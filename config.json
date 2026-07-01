@@ -1,0 +1,35 @@
+{
+  "connection": {
+    "mode": "rtu",
+    "host": "127.0.0.1",
+    "port": 502,
+    "serial_port": "COM1",
+    "baudrate": 9600,
+    "bytesize": 8,
+    "parity": "N",
+    "stopbits": 1,
+    "timeout": 3.0,
+    "slave": 1
+  },
+  "log_interval_sec": 0.5,
+  "log_points": [
+    {
+      "id": "p1782712068825",
+      "name": "ポイント1",
+      "function": "read_holding_registers",
+      "address": 0,
+      "count": 1,
+      "scale": 1.0,
+      "enabled": true
+    },
+    {
+      "id": "p1782712201296",
+      "name": "ポイント2",
+      "function": "read_holding_registers",
+      "address": 0,
+      "count": 1,
+      "scale": 1.0,
+      "enabled": true
+    }
+  ]
+}

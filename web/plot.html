@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>プロット - Modbus Master</title>
+    <link rel="stylesheet" href="../font-awesome/css/all.min.css" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main class="shell plot-shell">
+      <section class="panel plot plot-window-panel" data-panel="plot">
+        <div class="section-head">
+          <h2>プロット</h2>
+          <div class="plot-actions">
+            <span class="plot-hint">凡例の各データを「グラフ1〜」に割り当てると、同じ番号が1枚に重なります。</span>
+            <button id="clearPlotBtn" class="secondary"><i class="fa-solid fa-eraser"></i><span>クリア</span></button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div id="plotLegend" class="plot-legend hidden"></div>
+          <div id="plotArea" class="plot-area overlay"></div>
+          <div id="sampleTable" class="sample-table"></div>
+        </div>
+      </section>
+    </main>
+    <script src="plot.js"></script>
+  </body>
+</html>

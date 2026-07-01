@@ -1,0 +1,598 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import ipaddress
+import json
+import re
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+try:
+    import webview
+except ImportError:  # pragma: no cover - handled at runtime
+    webview = None
+
+
+APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+LOG_DIR = BASE_DIR / "logs"
+
+
+def _read_app_version() -> str:
+    """バージョンは ModbusMaster.iss を唯一の管理元とする。
+    exe ではビルド時に同梱された version.txt を、開発実行時は .iss を直接読む。"""
+    for base in (APP_DIR, BASE_DIR):
+        candidate = base / "version.txt"
+        try:
+            if candidate.exists():
+                text = candidate.read_text(encoding="utf-8").strip()
+                if text:
+                    return text
+        except OSError:
+            pass
+    iss = Path(__file__).resolve().parent / "ModbusMaster.iss"
+    try:
+        match = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', iss.read_text(encoding="utf-8"))
+        if match:
+            return match.group(1)
+    except OSError:
+        pass
+    return "dev"
+
+
+APP_VERSION = _read_app_version()
+ICON_PATH = APP_DIR / "icon.ico"
+
+
+@dataclass
+class ConnectionConfig:
+    mode: str = "tcp"
+    host: str = "127.0.0.1"
+    port: int = 502
+    serial_port: str = "COM1"
+    baudrate: int = 9600
+    bytesize: int = 8
+    parity: str = "N"
+    stopbits: int = 1
+    timeout: float = 3.0
+    slave: int = 1
+
+
+@dataclass
+class LogPoint:
+    id: str
+    name: str
+    function: str
+    address: int
+    count: int = 1
+    scale: float = 1.0
+    enabled: bool = True
+
+
+@dataclass
+class AppConfig:
+    connection: ConnectionConfig = field(default_factory=ConnectionConfig)
+    log_interval_sec: float = 1.0
+    log_points: list[LogPoint] = field(default_factory=list)
+
+
+class ModbusBridge:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._client: Any | None = None
+        self._connected_config: ConnectionConfig | None = None
+        self._config = self._load_config()
+        self._logging = False
+        self._log_thread: threading.Thread | None = None
+        self._latest_samples: list[dict[str, Any]] = []
+        self._console: deque[dict[str, str]] = deque(maxlen=1000)
+        self._plot_window: Any | None = None
+        LOG_DIR.mkdir(exist_ok=True)
+
+    def get_state(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "config": self._config_to_dict(self._config),
+            "connected": self._client is not None,
+            "logging": self._logging,
+            "logDir": str(LOG_DIR),
+            "samples": self._latest_samples[-300:],
+            "console": list(self._console)[-300:],
+        }
+
+    def get_console(self, after: int = 0) -> dict[str, Any]:
+        rows = list(self._console)
+        if after > 0:
+            rows = rows[after:]
+        return {"ok": True, "offset": max(0, len(self._console) - len(rows)), "console": rows}
+
+    def list_serial_ports(self) -> dict[str, Any]:
+        try:
+            from serial.tools import list_ports
+        except ImportError:
+            return {"ok": False, "ports": [], "error": "pyserial が未インストールです。"}
+        ports = [
+            {
+                "device": port.device,
+                "description": port.description or port.device,
+                "hwid": port.hwid or "",
+            }
+            for port in list_ports.comports()
+        ]
+        return {"ok": True, "ports": ports}
+
+    def save_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            self._config = self._parse_app_config(payload)
+            CONFIG_PATH.write_text(
+                json.dumps(self._config_to_dict(self._config), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            return {"ok": True, "config": self._config_to_dict(self._config)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def connect(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            config = self._parse_connection(payload)
+            client = self._create_client(config)
+            if not client.connect():
+                self._append_console("ERROR", "接続できませんでした。")
+                return {"ok": False, "error": "Modbus機器に接続できませんでした。設定と配線を確認してください。"}
+            with self._lock:
+                self._close_client()
+                self._client = client
+                self._connected_config = config
+                self._config.connection = config
+            self._append_console("INFO", f"接続: {self._connection_label(config)}")
+            return {"ok": True, "message": self._connection_label(config)}
+        except Exception as exc:
+            self._append_console("ERROR", f"接続エラー: {exc}")
+            return {"ok": False, "error": str(exc)}
+
+    def disconnect(self) -> dict[str, Any]:
+        self.stop_logging()
+        with self._lock:
+            self._close_client()
+        self._append_console("INFO", "切断しました。")
+        return {"ok": True}
+
+    def execute(self, request: dict[str, Any]) -> dict[str, Any]:
+        try:
+            with self._lock:
+                if self._client is None or self._connected_config is None:
+                    return {"ok": False, "error": "先に接続してください。"}
+                self._append_console("REQ", self._request_label(request))
+                result = self._execute_locked(self._client, self._connected_config.slave, request)
+                self._append_console("RES", self._result_label(request, result))
+                result.pop("raw", None)
+            return {"ok": True, "result": result}
+        except Exception as exc:
+            self._append_console("ERROR", str(exc))
+            return {"ok": False, "error": str(exc)}
+
+    def start_logging(self, payload: dict[str, Any]) -> dict[str, Any]:
+        saved = self.save_config(payload)
+        if not saved.get("ok"):
+            return saved
+        if self._client is None:
+            return {"ok": False, "error": "先に接続してください。"}
+        if self._logging:
+            return {"ok": True}
+        self._logging = True
+        self._log_thread = threading.Thread(target=self._logging_loop, daemon=True)
+        self._log_thread.start()
+        self._append_console("INFO", "ロギングを開始しました。")
+        return {"ok": True}
+
+    def stop_logging(self) -> dict[str, Any]:
+        self._logging = False
+        thread = self._log_thread
+        if thread and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._log_thread = None
+        self._append_console("INFO", "ロギングを停止しました。")
+        return {"ok": True}
+
+    def clear_samples(self) -> dict[str, Any]:
+        self._latest_samples.clear()
+        return {"ok": True}
+
+    def clear_console(self) -> dict[str, Any]:
+        self._console.clear()
+        return {"ok": True}
+
+    def open_plot_window(self) -> dict[str, Any]:
+        if webview is None:
+            return {"ok": False, "error": "webview が初期化されていません。"}
+        if self._plot_window is not None:
+            try:
+                self._plot_window.show()
+                return {"ok": True}
+            except Exception:
+                self._plot_window = None
+        try:
+            plot_url = (APP_DIR / "web" / "plot.html").as_uri() + "#desktop=1"
+            window = webview.create_window(
+                f"プロット - Modbus Master v{APP_VERSION}",
+                url=plot_url,
+                js_api=self,
+                width=1100,
+                height=600,
+                min_size=(1100, 600),
+            )
+            self._plot_window = window
+            window.events.closed += self._on_plot_closed
+            return {"ok": True}
+        except Exception as exc:
+            self._plot_window = None
+            return {"ok": False, "error": str(exc)}
+
+    def _on_plot_closed(self) -> None:
+        self._plot_window = None
+
+    def shutdown(self) -> None:
+        """アプリ終了時にロギング停止・プロット閉鎖・接続切断を保証する。"""
+        try:
+            self.stop_logging()
+        except Exception:
+            pass
+        window = self._plot_window
+        self._plot_window = None
+        if window is not None:
+            try:
+                window.destroy()
+            except Exception:
+                pass
+        with self._lock:
+            self._close_client()
+        self._append_console("INFO", "終了処理: 接続を切断しました。")
+
+    def _logging_loop(self) -> None:
+        path = LOG_DIR / f"modbus_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        fields = ["timestamp", "point_id", "name", "function", "address", "value", "status"]
+        with path.open("a", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            while self._logging:
+                started = time.monotonic()
+                rows = self._poll_log_points()
+                for row in rows:
+                    writer.writerow({key: row.get(key, "") for key in fields})
+                handle.flush()
+                self._latest_samples.extend(rows)
+                self._latest_samples = self._latest_samples[-1000:]
+                delay = max(0.05, float(self._config.log_interval_sec) - (time.monotonic() - started))
+                time.sleep(delay)
+
+    def _poll_log_points(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for point in [p for p in self._config.log_points if p.enabled]:
+            row = {
+                "timestamp": datetime.now().isoformat(timespec="milliseconds"),
+                "point_id": point.id,
+                "name": point.name,
+                "function": point.function,
+                "address": point.address,
+                "value": "",
+                "status": "ok",
+            }
+            try:
+                request = {
+                    "function": point.function,
+                    "address": point.address,
+                    "count": point.count,
+                }
+                with self._lock:
+                    if self._client is None or self._connected_config is None:
+                        raise RuntimeError("not connected")
+                    self._append_console("POLL", self._request_label(request, point.name))
+                    result = self._execute_locked(self._client, self._connected_config.slave, request)
+                values = result.get("values", [])
+                scaled_values = self._scale_values(values, point.scale)
+                row["value"] = ",".join(str(v) for v in scaled_values)
+                self._append_console("DATA", f"{point.name}: {row['value']}")
+            except Exception as exc:
+                row["status"] = str(exc)
+                self._append_console("ERROR", f"{point.name}: {exc}")
+            rows.append(row)
+        return rows
+
+    def _execute_locked(self, client: Any, slave: int, request: dict[str, Any]) -> dict[str, Any]:
+        function = str(request.get("function", "read_holding_registers"))
+        address = self._int(request.get("address"), "アドレス", 0, 65535)
+        count = self._int(request.get("count", 1), "点数", 1, 2000)
+        values = self._parse_values(request.get("values", ""))
+
+        if function == "read_coils":
+            response = self._call_modbus(client.read_coils, slave, address=address, count=count)
+            return self._read_response(response, count, "bits")
+        if function == "read_discrete_inputs":
+            response = self._call_modbus(client.read_discrete_inputs, slave, address=address, count=count)
+            return self._read_response(response, count, "bits")
+        if function == "read_holding_registers":
+            response = self._call_modbus(client.read_holding_registers, slave, address=address, count=count)
+            return self._read_response(response, count, "registers")
+        if function == "read_input_registers":
+            response = self._call_modbus(client.read_input_registers, slave, address=address, count=count)
+            return self._read_response(response, count, "registers")
+        if function == "write_single_coil":
+            if not values:
+                raise ValueError("書き込み値を指定してください。")
+            response = self._call_modbus(client.write_coil, slave, address=address, value=self._bool(values[0]))
+            self._raise_if_error(response)
+            return {"values": [self._bool(values[0])], "raw": str(response)}
+        if function == "write_single_register":
+            if not values:
+                raise ValueError("書き込み値を指定してください。")
+            value = self._int(values[0], "書き込み値", 0, 65535)
+            response = self._call_modbus(client.write_register, slave, address=address, value=value)
+            self._raise_if_error(response)
+            return {"values": [value], "raw": str(response)}
+        if function == "write_multiple_coils":
+            if not values:
+                raise ValueError("書き込み値をカンマ区切りで指定してください。")
+            bools = [self._bool(value) for value in values]
+            response = self._call_modbus(client.write_coils, slave, address=address, values=bools)
+            self._raise_if_error(response)
+            return {"values": bools, "raw": str(response)}
+        if function == "write_multiple_registers":
+            if not values:
+                raise ValueError("書き込み値をカンマ区切りで指定してください。")
+            regs = [self._int(value, "書き込み値", 0, 65535) for value in values]
+            response = self._call_modbus(client.write_registers, slave, address=address, values=regs)
+            self._raise_if_error(response)
+            return {"values": regs, "raw": str(response)}
+        raise ValueError(f"未対応のファンクションです: {function}")
+
+    def _create_client(self, config: ConnectionConfig) -> Any:
+        try:
+            from pymodbus.client import ModbusSerialClient, ModbusTcpClient
+        except ImportError as exc:
+            raise RuntimeError("pymodbus が未インストールです。pip install -r requirements.txt を実行してください。") from exc
+
+        if config.mode == "tcp":
+            return ModbusTcpClient(
+                host=config.host,
+                port=config.port,
+                timeout=config.timeout,
+                trace_packet=self._trace_packet,
+                trace_connect=self._trace_connect,
+            )
+        if config.mode == "rtu":
+            return ModbusSerialClient(
+                port=config.serial_port,
+                baudrate=config.baudrate,
+                bytesize=config.bytesize,
+                parity=config.parity,
+                stopbits=config.stopbits,
+                timeout=config.timeout,
+                trace_packet=self._trace_packet,
+                trace_connect=self._trace_connect,
+            )
+        raise ValueError("通信方式は TCP または RTU を選択してください。")
+
+    def _close_client(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            finally:
+                self._client = None
+                self._connected_config = None
+
+    def _load_config(self) -> AppConfig:
+        if not CONFIG_PATH.exists():
+            return AppConfig(
+                log_points=[
+                    LogPoint(id="hr0", name="保持レジスタ 0", function="read_holding_registers", address=0, count=1)
+                ]
+            )
+        try:
+            return self._parse_app_config(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        except Exception:
+            return AppConfig()
+
+    def _parse_app_config(self, payload: dict[str, Any]) -> AppConfig:
+        connection = self._parse_connection(payload.get("connection", payload))
+        interval = float(payload.get("log_interval_sec", payload.get("logIntervalSec", 1.0)))
+        if interval < 0.1:
+            raise ValueError("ロギング周期は 0.1 秒以上にしてください。")
+        points = []
+        for item in payload.get("log_points", payload.get("logPoints", [])):
+            points.append(
+                LogPoint(
+                    id=str(item.get("id") or f"p{len(points) + 1}"),
+                    name=str(item.get("name") or f"ポイント{len(points) + 1}"),
+                    function=str(item.get("function") or "read_holding_registers"),
+                    address=self._int(item.get("address", 0), "アドレス", 0, 65535),
+                    count=self._int(item.get("count", 1), "点数", 1, 125),
+                    scale=float(item.get("scale", 1.0)),
+                    enabled=bool(item.get("enabled", True)),
+                )
+            )
+        return AppConfig(connection=connection, log_interval_sec=interval, log_points=points)
+
+    def _parse_connection(self, payload: dict[str, Any]) -> ConnectionConfig:
+        mode = str(payload.get("mode", "tcp")).lower()
+        if mode not in {"tcp", "rtu"}:
+            raise ValueError("通信方式は TCP または RTU を選択してください。")
+        host = str(payload.get("host", "127.0.0.1")).strip() or "127.0.0.1"
+        try:
+            ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError("IPアドレスの形式が正しくありません。例: 192.168.0.10") from exc
+        parity = str(payload.get("parity", "N")).upper()[:1] or "N"
+        if parity not in {"N", "E", "O"}:
+            raise ValueError("パリティは なし / 偶数 / 奇数 から選択してください。")
+        return ConnectionConfig(
+            mode=mode,
+            host=host,
+            port=self._int(payload.get("port", 502), "TCPポート", 1, 65535),
+            serial_port=str(payload.get("serial_port", payload.get("serialPort", "COM1"))).strip() or "COM1",
+            baudrate=self._int(payload.get("baudrate", 9600), "ボーレート", 300, 4000000),
+            bytesize=self._int(payload.get("bytesize", 8), "データビット", 5, 8),
+            parity=parity,
+            stopbits=self._int(payload.get("stopbits", 1), "ストップビット", 1, 2),
+            timeout=float(payload.get("timeout", 3.0)),
+            slave=self._int(payload.get("slave", 1), "スレーブID", 0, 247),
+        )
+
+    def _read_response(self, response: Any, count: int, attr: str) -> dict[str, Any]:
+        self._raise_if_error(response)
+        values = list(getattr(response, attr))[:count]
+        return {"values": values, "raw": str(response)}
+
+    def _raise_if_error(self, response: Any) -> None:
+        if response is None:
+            raise RuntimeError("応答がありません。")
+        if hasattr(response, "isError") and response.isError():
+            raise RuntimeError(str(response))
+
+    def _call_modbus(self, method: Any, slave: int, **kwargs: Any) -> Any:
+        try:
+            return method(**kwargs, device_id=slave)
+        except TypeError as exc:
+            if "device_id" not in str(exc):
+                raise
+            return method(**kwargs, slave=slave)
+
+    def _trace_packet(self, sending: bool, data: bytes) -> bytes:
+        direction = "TX" if sending else "RX"
+        self._append_console(direction, self._hex(data))
+        return data
+
+    def _trace_connect(self, connected: bool) -> None:
+        self._append_console("INFO", "通信ポート接続" if connected else "通信ポート切断")
+
+    def _append_console(self, kind: str, message: str) -> None:
+        self._console.append(
+            {
+                "time": datetime.now().strftime("%H:%M:%S.%f")[:-3],
+                "kind": kind,
+                "message": str(message),
+            }
+        )
+
+    def _request_label(self, request: dict[str, Any], name: str = "") -> str:
+        prefix = f"{name} " if name else ""
+        function = request.get("function", "")
+        address = request.get("address", "")
+        count = request.get("count", "")
+        values = request.get("values", "")
+        suffix = f" values={values}" if values not in ("", None) else ""
+        return f"{prefix}{function} address={address} count={count}{suffix}"
+
+    def _result_label(self, request: dict[str, Any], result: dict[str, Any]) -> str:
+        function = str(request.get("function", ""))
+        address = request.get("address", "")
+        values = ", ".join(str(value) for value in result.get("values", []))
+        if function.startswith("write"):
+            return f"書き込み完了 アドレス={address} 値={values}"
+        return f"読み出し アドレス={address} 値={values}"
+
+    def _hex(self, data: bytes) -> str:
+        if not data:
+            return "(empty)"
+        return " ".join(f"{byte:02X}" for byte in data)
+
+    def _config_to_dict(self, config: AppConfig) -> dict[str, Any]:
+        return {
+            "connection": asdict(config.connection),
+            "log_interval_sec": config.log_interval_sec,
+            "log_points": [asdict(point) for point in config.log_points],
+        }
+
+    def _connection_label(self, config: ConnectionConfig) -> str:
+        if config.mode == "tcp":
+            return f"TCP {config.host}:{config.port} / Slave {config.slave}"
+        return f"RTU {config.serial_port} {config.baudrate}bps / Slave {config.slave}"
+
+    def _parse_values(self, raw: Any) -> list[Any]:
+        if isinstance(raw, list):
+            return raw
+        return [part.strip() for part in str(raw).split(",") if part.strip()]
+
+    def _scale_values(self, values: list[Any], scale: float) -> list[Any]:
+        scaled = []
+        for value in values:
+            if isinstance(value, bool):
+                scaled.append(value)
+                continue
+            try:
+                number = float(value) * scale
+            except (TypeError, ValueError):
+                scaled.append(value)
+                continue
+            scaled.append(int(number) if number.is_integer() else round(number, 6))
+        return scaled
+
+    def _int(self, value: Any, label: str, minimum: int, maximum: int) -> int:
+        try:
+            if isinstance(value, str):
+                text = value.strip().replace("_", "")
+                number = int(text, 0)
+            else:
+                number = int(value)
+        except Exception as exc:
+            raise ValueError(f"{label}は10進数または16進数（例: 10 / 0x0A）で入力してください。") from exc
+        if number < minimum or number > maximum:
+            raise ValueError(f"{label}は {minimum} から {maximum} の範囲で入力してください。")
+        return number
+
+    def _bool(self, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in {"1", "true", "on", "yes"}:
+            return True
+        if text in {"0", "false", "off", "no"}:
+            return False
+        try:
+            number = int(text, 0)
+        except ValueError:
+            number = -1
+        if number == 1:
+            return True
+        if number == 0:
+            return False
+        raise ValueError("コイル値は 0/1 または true/false で入力してください。")
+
+
+def run(debug: bool = False) -> None:
+    if webview is None:
+        raise RuntimeError("pywebview が未インストールです。pip install -r requirements.txt を実行してください。")
+    api = ModbusBridge()
+    index = APP_DIR / "web" / "index.html"
+    window = webview.create_window(
+        f"Modbus Master v{APP_VERSION}",
+        url=index.as_uri() + "#desktop=1",
+        js_api=api,
+        width=1200,
+        height=900,
+        min_size=(1200, 900),
+    )
+    window.events.closed += api.shutdown
+    start_kwargs: dict[str, Any] = {"gui": "edgechromium"}
+    if debug:
+        start_kwargs["debug"] = True
+    if ICON_PATH.exists():
+        start_kwargs["icon"] = str(ICON_PATH)
+    try:
+        webview.start(**start_kwargs)
+    finally:
+        api.shutdown()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--debug", action="store_true", help="Open WebView with developer tools enabled.")
+    args = parser.parse_args()
+    run(debug=args.debug)

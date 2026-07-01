@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Modbus Master</title>
+    <link rel="stylesheet" href="../font-awesome/css/all.min.css" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="toolbar">
+        <div class="toolbar-actions">
+          <button id="connectBtn"><i class="fa-solid fa-plug"></i><span>接続</span></button>
+          <button id="disconnectBtn" class="secondary"><i class="fa-solid fa-power-off"></i><span>切断</span></button>
+          <button id="settingsBtn" class="secondary"><i class="fa-solid fa-gear"></i><span>設定</span></button>
+          <button id="openPlotBtn" class="secondary"><i class="fa-solid fa-chart-line"></i><span>プロット</span></button>
+        </div>
+        <div class="connection-summary" id="connectionSummary">未接続</div>
+      </section>
+
+      <section class="work">
+        <div class="panel execute" data-panel="execute">
+          <div class="section-head">
+            <h2><button type="button" class="panel-toggle" aria-expanded="true" title="折り畳む"><i class="fa-solid fa-chevron-down"></i></button>手動実行</h2>
+            <button id="executeBtn"><i class="fa-solid fa-play"></i><span>実行</span></button>
+          </div>
+          <div class="panel-body">
+            <div class="grid operation">
+              <label>ファンクション<select id="functionSelect"></select></label>
+              <label>アドレス<input id="address" value="0" placeholder="例: 10 / 0x0A" /></label>
+              <label>点数<input id="count" type="number" min="1" value="1" /></label>
+              <label>書き込み値<input id="values" placeholder="例: 1 または 0x64,200" /></label>
+            </div>
+            <div id="executeResult" class="result-box hidden"></div>
+          </div>
+        </div>
+
+        <div class="panel logging" data-panel="logging">
+          <div class="section-head">
+            <h2><button type="button" class="panel-toggle" aria-expanded="true" title="折り畳む"><i class="fa-solid fa-chevron-down"></i></button>ロギングポイント</h2>
+            <div>
+              <button id="addPointBtn" class="secondary"><i class="fa-solid fa-plus"></i><span>追加</span></button>
+              <button id="startLogBtn"><i class="fa-solid fa-record-vinyl"></i><span>開始</span></button>
+              <button id="stopLogBtn" class="secondary"><i class="fa-solid fa-stop"></i><span>停止</span></button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <p class="panel-note">アドレスはModbusの0起点で入力します。例：40001は0、40011は10または0x0A。</p>
+            <div class="point-row point-header" aria-hidden="true">
+              <span>有効</span>
+              <span>名称</span>
+              <span>読み出し</span>
+              <span>アドレス</span>
+              <span>点数</span>
+              <span>スケール</span>
+              <span></span>
+            </div>
+            <div id="points" class="points"></div>
+          </div>
+        </div>
+
+        <div class="panel console-panel" data-panel="console">
+          <div class="section-head">
+            <h2><button type="button" class="panel-toggle" aria-expanded="true" title="折り畳む"><i class="fa-solid fa-chevron-down"></i></button>結果・通信コンソール</h2>
+            <button id="clearConsoleBtn" class="secondary"><i class="fa-solid fa-trash-can"></i><span>クリア</span></button>
+          </div>
+          <div class="panel-body">
+            <div id="consoleBox" class="console"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+    <div id="notice-bar" class="notice-bar hidden" role="status" aria-live="polite"></div>
+
+    <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-backdrop" data-close-settings></div>
+      <section class="modal-window">
+        <div class="modal-head">
+          <div>
+            <h2>通信設定</h2>
+            <p id="settingsHint">変更は自動保存されます。</p>
+          </div>
+          <button class="secondary icon-btn" data-close-settings title="閉じる"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-mode="tcp">TCP</button>
+          <button class="tab" data-mode="rtu">RTU</button>
+        </div>
+        <div class="grid settings-grid">
+          <label class="tcp-field">IPアドレス<input id="host" value="127.0.0.1" /></label>
+          <label class="tcp-field">TCPポート<input id="port" type="number" min="1" max="65535" value="502" /></label>
+          <label class="rtu-field hidden">COMポート<select id="serialPort"></select></label>
+          <label class="rtu-field hidden">ボーレート<input id="baudrate" type="number" value="9600" /></label>
+          <label class="rtu-field hidden">データビット<input id="bytesize" type="number" min="5" max="8" value="8" /></label>
+          <label class="rtu-field hidden">パリティ<select id="parity"><option value="N">なし</option><option value="E">偶数</option><option value="O">奇数</option></select></label>
+          <label class="rtu-field hidden">ストップビット<select id="stopbits"><option>1</option><option>2</option></select></label>
+          <label>スレーブID<input id="slave" value="1" placeholder="例: 1 / 0x01" /></label>
+          <label>タイムアウト秒<input id="timeout" type="number" min="0.1" step="0.1" value="3.0" /></label>
+          <label>ロギング周期秒<input id="logInterval" type="number" min="0.1" step="0.1" value="1.0" /></label>
+        </div>
+      </section>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
