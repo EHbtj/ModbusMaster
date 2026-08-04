@@ -24,6 +24,7 @@ let pollTimer = null;
 let autoSaveTimer = null;
 let isApplyingConfig = false;
 let noticeTimer = null;
+let currentAddressBase = 0;
 
 const $ = (id) => document.getElementById(id);
 
@@ -102,11 +103,12 @@ function bindPanelToggles() {
 }
 
 function bindAutoSave() {
-  const ids = ["host", "port", "serialPort", "baudrate", "bytesize", "parity", "stopbits", "slave", "timeout", "logInterval"];
+  const ids = ["host", "port", "serialPort", "baudrate", "bytesize", "parity", "stopbits", "slave", "addressBase", "timeout", "logInterval"];
   ids.forEach((id) => {
     $(id).addEventListener("input", scheduleAutoSave);
     $(id).addEventListener("change", scheduleAutoSave);
   });
+  $("addressBase").addEventListener("input", rebaseVisibleAddresses);
   $("points").addEventListener("input", scheduleAutoSave);
   $("points").addEventListener("change", scheduleAutoSave);
 }
@@ -170,8 +172,14 @@ function applyConfig(config) {
   $("stopbits").value = c.stopbits ?? 1;
   $("slave").value = c.slave ?? 1;
   $("timeout").value = c.timeout ?? 3;
+  currentAddressBase = Number(config.address_base ?? 0);
+  $("addressBase").value = currentAddressBase;
+  if ($("address").value === "0" && currentAddressBase !== 0) {
+    $("address").value = currentAddressBase;
+  }
   $("logInterval").value = config.log_interval_sec ?? 1;
   state.config.log_points = config.log_points || [];
+  updateAddressHints();
   isApplyingConfig = false;
 }
 
@@ -189,6 +197,7 @@ function collectConfig() {
       slave: $("slave").value.trim(),
       timeout: Number($("timeout").value),
     },
+    address_base: $("addressBase").value.trim(),
     log_interval_sec: Number($("logInterval").value),
     log_points: collectPoints(),
   };
@@ -199,6 +208,39 @@ function setMode(nextMode) {
   document.querySelectorAll(".tab").forEach((button) => button.classList.toggle("active", button.dataset.mode === mode));
   document.querySelectorAll(".tcp-field").forEach((el) => el.classList.toggle("hidden", mode !== "tcp"));
   document.querySelectorAll(".rtu-field").forEach((el) => el.classList.toggle("hidden", mode !== "rtu"));
+}
+
+function parseInteger(text) {
+  const value = String(text ?? "").trim().replaceAll("_", "");
+  if (!value) return NaN;
+  return Number(value);
+}
+
+function updateAddressHints() {
+  const base = parseInteger($("addressBase").value);
+  const validBase = Number.isInteger(base) && base >= 0;
+  const shownBase = validBase ? base : 0;
+  $("addressLabel").textContent = `アドレス（ベース ${shownBase}）`;
+  $("address").placeholder = shownBase === 0 ? "例: 10 / 0x0A" : `例: ${shownBase}`;
+  $("address").title = `入力値からベース ${shownBase} を引いて通信します。`;
+  document.querySelectorAll('[data-field="address"]').forEach((input) => {
+    input.placeholder = `例: ${shownBase}`;
+    input.title = `入力値からベース ${shownBase} を引いて通信します。`;
+  });
+}
+
+function rebaseVisibleAddresses() {
+  const nextBase = parseInteger($("addressBase").value);
+  if (!Number.isInteger(nextBase) || nextBase < 0 || nextBase > 2147418112) return;
+  const delta = nextBase - currentAddressBase;
+  if (delta === 0) return;
+  const inputs = [$("address"), ...document.querySelectorAll('[data-field="address"]')];
+  inputs.forEach((input) => {
+    const address = parseInteger(input.value);
+    if (Number.isInteger(address)) input.value = address + delta;
+  });
+  currentAddressBase = nextBase;
+  updateAddressHints();
 }
 
 function openSettings() {
@@ -269,6 +311,8 @@ async function saveConfig(options = {}) {
     return;
   }
   state.config = response.config;
+  currentAddressBase = Number(response.config.address_base ?? 0);
+  updateAddressHints();
   $("settingsHint").textContent = "保存済み";
   if (!options.quiet) showNotice("設定を保存しました。", "success");
 }
@@ -327,7 +371,7 @@ function renderExecuteResult(request, result) {
     box.classList.remove("hidden");
     return;
   }
-  const start = Number(request.address);
+  const start = parseInteger(request.address);
   const rows = values
     .map((v, i) => {
       const addr = Number.isFinite(start) ? start + i : i;
@@ -355,6 +399,7 @@ function renderPoints() {
       scheduleAutoSave();
     });
   });
+  updateAddressHints();
 }
 
 function pointTemplate(point) {
@@ -364,7 +409,7 @@ function pointTemplate(point) {
       <input data-field="enabled" type="checkbox" ${point.enabled ? "checked" : ""} title="有効" />
       <input data-field="name" value="${escapeHtml(point.name)}" />
       <select data-field="function">${options}</select>
-      <input data-field="address" value="${point.address}" placeholder="例: 0 / 0x10" title="Modbusの0起点アドレス。例: 40001は0、40011は10または0x0A" />
+      <input data-field="address" value="${point.address}" />
       <input data-field="count" type="number" min="1" value="${point.count}" placeholder="例: 1" title="指定アドレスから連続して読み出す点数" />
       <input data-field="scale" type="number" step="any" value="${point.scale ?? 1}" placeholder="例: 0.1" title="読み出した数値に掛ける係数。例: 123 x 0.1 = 12.3" />
       <button class="secondary icon-btn" data-remove="${point.id}" title="削除"><i class="fa-solid fa-trash-can"></i></button>
@@ -386,7 +431,8 @@ function collectPoints() {
 function addPoint() {
   state.config.log_points = collectPoints();
   const id = `p${Date.now()}`;
-  state.config.log_points.push({ id, enabled: true, name: `ポイント${state.config.log_points.length + 1}`, function: "read_holding_registers", address: 0, count: 1, scale: 1 });
+  const addressBase = parseInteger($("addressBase").value);
+  state.config.log_points.push({ id, enabled: true, name: `ポイント${state.config.log_points.length + 1}`, function: "read_holding_registers", address: Number.isInteger(addressBase) ? addressBase : 0, count: 1, scale: 1 });
   renderPoints();
   scheduleAutoSave();
 }

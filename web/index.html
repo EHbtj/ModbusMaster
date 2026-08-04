@@ -28,9 +28,9 @@
           <div class="panel-body">
             <div class="grid operation">
               <label>ファンクション<select id="functionSelect"></select></label>
-              <label>アドレス<input id="address" value="0" placeholder="例: 10 / 0x0A" /></label>
+              <label><span id="addressLabel">アドレス</span><input id="address" value="0" placeholder="例: 10 / 0x0A" /></label>
               <label>点数<input id="count" type="number" min="1" value="1" /></label>
-              <label>書き込み値<input id="values" placeholder="例: 1 または 0x64,200" /></label>
+              <label>書き込み値<input id="values" placeholder="10進数または16進数、複数はカンマ区切り（例: 100, 0xC8）" /></label>
             </div>
             <div id="executeResult" class="result-box hidden"></div>
           </div>
@@ -46,7 +46,6 @@
             </div>
           </div>
           <div class="panel-body">
-            <p class="panel-note">アドレスはModbusの0起点で入力します。例：40001は0、40011は10または0x0A。</p>
             <div class="point-row point-header" aria-hidden="true">
               <span>有効</span>
               <span>名称</span>
@@ -91,13 +90,34 @@
           <label class="tcp-field">IPアドレス<input id="host" value="127.0.0.1" /></label>
           <label class="tcp-field">TCPポート<input id="port" type="number" min="1" max="65535" value="502" /></label>
           <label class="rtu-field hidden">COMポート<select id="serialPort"></select></label>
-          <label class="rtu-field hidden">ボーレート<input id="baudrate" type="number" value="9600" /></label>
-          <label class="rtu-field hidden">データビット<input id="bytesize" type="number" min="5" max="8" value="8" /></label>
+          <label class="rtu-field hidden">ボーレート<input id="baudrate" type="number" min="300" max="4000000" list="baudrateOptions" value="9600" /></label>
+          <datalist id="baudrateOptions">
+            <option value="300"></option>
+            <option value="600"></option>
+            <option value="1200"></option>
+            <option value="2400"></option>
+            <option value="4800"></option>
+            <option value="9600"></option>
+            <option value="19200"></option>
+            <option value="38400"></option>
+            <option value="57600"></option>
+            <option value="115200"></option>
+            <option value="250000"></option>
+            <option value="500000"></option>
+          </datalist>
+          <label class="rtu-field hidden">データビット<input id="bytesize" type="number" min="5" max="8" list="bytesizeOptions" value="8" /></label>
+          <datalist id="bytesizeOptions">
+            <option value="5"></option>
+            <option value="6"></option>
+            <option value="7"></option>
+            <option value="8"></option>
+          </datalist>
           <label class="rtu-field hidden">パリティ<select id="parity"><option value="N">なし</option><option value="E">偶数</option><option value="O">奇数</option></select></label>
           <label class="rtu-field hidden">ストップビット<select id="stopbits"><option>1</option><option>2</option></select></label>
           <label>スレーブID<input id="slave" value="1" placeholder="例: 1 / 0x01" /></label>
-          <label>タイムアウト秒<input id="timeout" type="number" min="0.1" step="0.1" value="3.0" /></label>
-          <label>ロギング周期秒<input id="logInterval" type="number" min="0.1" step="0.1" value="1.0" /></label>
+          <label>アドレスベース<input id="addressBase" value="0" placeholder="例: 0 / 40001" title="入力するアドレスからこの値を引いた値をModbusへ送信します。例: 40001を設定すると、入力40001を実アドレス0として通信します。" /></label>
+          <label>タイムアウト[sec]<input id="timeout" type="number" min="0.1" step="0.1" value="3.0" /></label>
+          <label>ロギング周期[sec]<input id="logInterval" type="number" min="0.1" step="0.1" value="1.0" /></label>
         </div>
       </section>
     </div>

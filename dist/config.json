@@ -4,7 +4,7 @@
     "host": "127.0.0.1",
     "port": 502,
     "serial_port": "COM1",
-    "baudrate": 9600,
+    "baudrate": 11520,
     "bytesize": 8,
     "parity": "N",
     "stopbits": 1,
@@ -15,25 +15,7 @@
   "log_points": [
     {
       "id": "p1782712068825",
-      "name": "ポイント6",
-      "function": "read_holding_registers",
-      "address": 0,
-      "count": 1,
-      "scale": 1.0,
-      "enabled": true
-    },
-    {
-      "id": "p1782712069094",
-      "name": "ポイント7",
-      "function": "read_holding_registers",
-      "address": 0,
-      "count": 1,
-      "scale": 1.0,
-      "enabled": true
-    },
-    {
-      "id": "p1782712069368",
-      "name": "ポイント8",
+      "name": "ポイント1",
       "function": "read_holding_registers",
       "address": 0,
       "count": 1,
@@ -42,16 +24,7 @@
     },
     {
       "id": "p1782712201296",
-      "name": "ポイント4",
-      "function": "read_holding_registers",
-      "address": 0,
-      "count": 1,
-      "scale": 1.0,
-      "enabled": true
-    },
-    {
-      "id": "p1782712201710",
-      "name": "ポイント5",
+      "name": "ポイント2",
       "function": "read_holding_registers",
       "address": 0,
       "count": 1,

@@ -21,10 +21,14 @@ if not exist dist\ModbusMaster.exe (
 
 echo.
 echo === Step 2/2: Building installer ===
-set "ISCC=ISCC.exe"
-where ISCC.exe >nul 2>nul
-if errorlevel 1 (
-  if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+set "ISCC="
+for /f "delims=" %%I in ('where ISCC.exe 2^>nul') do if not defined ISCC set "ISCC=%%I"
+if not defined ISCC if exist "%ProgramFiles%\Inno Setup 7\ISCC.exe" set "ISCC=%ProgramFiles%\Inno Setup 7\ISCC.exe"
+if not defined ISCC if exist "%ProgramFiles(x86)%\Inno Setup 7\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 7\ISCC.exe"
+
+if not defined ISCC (
+  echo Inno Setup 7 compiler ^(ISCC.exe^) was not found.
+  goto error
 )
 
 if not exist installer mkdir installer
@@ -39,7 +43,7 @@ goto end
 
 :error
 echo.
-echo Installer build failed. Install Inno Setup 6 or add ISCC.exe to PATH.
+echo Installer build failed. Install Inno Setup 7 or add ISCC.exe to PATH.
 pause
 exit /b 1
 

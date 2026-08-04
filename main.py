@@ -52,6 +52,21 @@ APP_VERSION = _read_app_version()
 ICON_PATH = APP_DIR / "icon.ico"
 
 
+def _serial_port_sort_key(device: str) -> tuple[Any, ...]:
+    """Sort Windows COM ports by their numeric suffix (COM2 before COM10)."""
+    name = str(device).strip()
+    match = re.fullmatch(r"COM(\d+)", name, flags=re.IGNORECASE)
+    if match:
+        return (0, int(match.group(1)), name.casefold())
+
+    # Keep non-Windows device names deterministic and naturally ordered too.
+    natural_parts = tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in re.split(r"(\d+)", name.casefold())
+    )
+    return (1, natural_parts)
+
+
 @dataclass
 class ConnectionConfig:
     mode: str = "tcp"
@@ -80,6 +95,7 @@ class LogPoint:
 @dataclass
 class AppConfig:
     connection: ConnectionConfig = field(default_factory=ConnectionConfig)
+    address_base: int = 0
     log_interval_sec: float = 1.0
     log_points: list[LogPoint] = field(default_factory=list)
 
@@ -127,6 +143,7 @@ class ModbusBridge:
             }
             for port in list_ports.comports()
         ]
+        ports.sort(key=lambda port: _serial_port_sort_key(port["device"]))
         return {"ok": True, "ports": ports}
 
     def save_config(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -308,7 +325,12 @@ class ModbusBridge:
 
     def _execute_locked(self, client: Any, slave: int, request: dict[str, Any]) -> dict[str, Any]:
         function = str(request.get("function", "read_holding_registers"))
-        address = self._int(request.get("address"), "アドレス", 0, 65535)
+        display_address = self._int(request.get("address"), "アドレス", 0, 2147483647)
+        address = display_address - self._config.address_base
+        if not 0 <= address <= 65535:
+            minimum = self._config.address_base
+            maximum = minimum + 65535
+            raise ValueError(f"アドレスは {minimum}～{maximum} の範囲で指定してください。")
         count = self._int(request.get("count", 1), "点数", 1, 2000)
         values = self._parse_values(request.get("values", ""))
 
@@ -402,6 +424,12 @@ class ModbusBridge:
 
     def _parse_app_config(self, payload: dict[str, Any]) -> AppConfig:
         connection = self._parse_connection(payload.get("connection", payload))
+        address_base = self._int(
+            payload.get("address_base", payload.get("addressBase", 0)),
+            "アドレスベース",
+            0,
+            2147418112,
+        )
         interval = float(payload.get("log_interval_sec", payload.get("logIntervalSec", 1.0)))
         if interval < 0.1:
             raise ValueError("ロギング周期は 0.1 秒以上にしてください。")
@@ -412,13 +440,23 @@ class ModbusBridge:
                     id=str(item.get("id") or f"p{len(points) + 1}"),
                     name=str(item.get("name") or f"ポイント{len(points) + 1}"),
                     function=str(item.get("function") or "read_holding_registers"),
-                    address=self._int(item.get("address", 0), "アドレス", 0, 65535),
+                    address=self._int(
+                        item.get("address", address_base),
+                        "アドレス",
+                        address_base,
+                        address_base + 65535,
+                    ),
                     count=self._int(item.get("count", 1), "点数", 1, 125),
                     scale=float(item.get("scale", 1.0)),
                     enabled=bool(item.get("enabled", True)),
                 )
             )
-        return AppConfig(connection=connection, log_interval_sec=interval, log_points=points)
+        return AppConfig(
+            connection=connection,
+            address_base=address_base,
+            log_interval_sec=interval,
+            log_points=points,
+        )
 
     def _parse_connection(self, payload: dict[str, Any]) -> ConnectionConfig:
         mode = str(payload.get("mode", "tcp")).lower()
@@ -506,6 +544,7 @@ class ModbusBridge:
     def _config_to_dict(self, config: AppConfig) -> dict[str, Any]:
         return {
             "connection": asdict(config.connection),
+            "address_base": config.address_base,
             "log_interval_sec": config.log_interval_sec,
             "log_points": [asdict(point) for point in config.log_points],
         }

@@ -196,6 +196,16 @@ input, select {
   color: #1d252c;
 }
 
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2342505a' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 10px 6px;
+}
+
 .hidden { display: none !important; }
 
 .section-head {
@@ -234,6 +244,10 @@ input, select {
 .point-row select {
   min-height: 34px;
   padding: 6px 8px;
+}
+
+.point-row select {
+  padding-right: 30px;
 }
 
 .point-header {
@@ -318,7 +332,7 @@ input, select {
 .legend-pane {
   width: auto;
   min-width: 96px;
-  padding: 4px 6px;
+  padding: 4px 28px 4px 6px;
 }
 
 .legend-swatch {
