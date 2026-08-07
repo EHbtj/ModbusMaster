@@ -31,19 +31,11 @@ exe 化:
 .\build-exe.bat
 ```
 
-生成物は `dist\ModbusMaster.exe` です。Web UI と Font Awesome は exe に同梱され、`config.json` と `logs` フォルダも `dist` に用意されます。
+生成物は `dist\ModbusMaster` フォルダです。実行ファイルは
+`dist\ModbusMaster\ModbusMaster.exe` にあり、必要なライブラリ、Web UI、Font Awesome、
+`config.json`、`logs` フォルダも同じ配布フォルダ内に用意されます。
 
-インストーラ生成:
-
-```powershell
-.\build-installer.bat
-```
-
-64-bit 版 Inno Setup 7 が必要です。生成物は `installer\ModbusMasterSetup_<version>.exe` です。
-
-バージョンは `ModbusMaster.iss` の `#define MyAppVersion` だけで管理します。
-この値がウィンドウタイトルバーとインストーラのファイル名に反映されます
-（ビルド時に `version.txt` を生成して exe に同梱しています）。
+バージョンは `version.txt` で管理し、ウィンドウタイトルバーに反映されます。
 
 ## 注意
 

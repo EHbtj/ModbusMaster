@@ -10,27 +10,30 @@ echo Ensuring PyInstaller...
 python -m pip install pyinstaller
 if errorlevel 1 goto error
 
-echo Reading version from ModbusMaster.iss...
+echo Reading version from version.txt...
 set "APP_VERSION="
-for /f "tokens=3" %%v in ('findstr /b /c:"#define MyAppVersion" ModbusMaster.iss') do set "APP_VERSION=%%v"
-set "APP_VERSION=%APP_VERSION:"=%"
+set /p APP_VERSION=<version.txt
 if not defined APP_VERSION (
-  echo Could not read MyAppVersion from ModbusMaster.iss.
+  echo Could not read the version from version.txt.
   goto error
 )
->version.txt echo %APP_VERSION%
 echo Version: %APP_VERSION%
 
-echo Building ModbusMaster.exe...
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name ModbusMaster --icon icon.ico --add-data "web;web" --add-data "font-awesome;font-awesome" --add-data "version.txt;." --add-data "icon.ico;." --collect-submodules pymodbus --collect-submodules serial main.py
+if exist dist\ModbusMaster.exe (
+  echo Removing old single-file build...
+  del /Q dist\ModbusMaster.exe
+  if errorlevel 1 goto error
+)
+
+echo Building ModbusMaster folder...
+python -m PyInstaller --noconfirm --clean ModbusMaster.spec
 if errorlevel 1 goto error
 
-if not exist dist mkdir dist
-copy /Y config.json dist\config.json >nul
-if not exist dist\logs mkdir dist\logs
+copy /Y config.json dist\ModbusMaster\config.json >nul
+if not exist dist\ModbusMaster\logs mkdir dist\ModbusMaster\logs
 
 echo.
-echo Build complete: dist\ModbusMaster.exe
+echo Build complete: dist\ModbusMaster\ModbusMaster.exe
 if not defined NOPAUSE pause
 exit /b 0
 
