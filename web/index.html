@@ -14,7 +14,6 @@
           <button id="connectBtn"><i class="fa-solid fa-plug"></i><span>接続</span></button>
           <button id="disconnectBtn" class="secondary"><i class="fa-solid fa-power-off"></i><span>切断</span></button>
           <button id="settingsBtn" class="secondary"><i class="fa-solid fa-gear"></i><span>設定</span></button>
-          <button id="openPlotBtn" class="secondary"><i class="fa-solid fa-chart-line"></i><span>プロット</span></button>
         </div>
         <div class="connection-summary" id="connectionSummary">未接続</div>
       </section>
@@ -39,11 +38,7 @@
         <div class="panel logging" data-panel="logging">
           <div class="section-head">
             <h2><button type="button" class="panel-toggle" aria-expanded="true" title="折り畳む"><i class="fa-solid fa-chevron-down"></i></button>ロギングポイント</h2>
-            <div>
-              <button id="addPointBtn" class="secondary"><i class="fa-solid fa-plus"></i><span>追加</span></button>
-              <button id="startLogBtn"><i class="fa-solid fa-record-vinyl"></i><span>開始</span></button>
-              <button id="stopLogBtn" class="secondary"><i class="fa-solid fa-stop"></i><span>停止</span></button>
-            </div>
+            <button id="addPointBtn" class="secondary"><i class="fa-solid fa-plus"></i><span>追加</span></button>
           </div>
           <div class="panel-body">
             <div class="point-row point-header" aria-hidden="true">
@@ -58,6 +53,49 @@
             <div id="points" class="points"></div>
           </div>
         </div>
+
+        <section class="panel" data-panel="currentValues">
+          <div class="section-head">
+            <h2><button type="button" class="panel-toggle" aria-expanded="true" title="折り畳む"><i class="fa-solid fa-chevron-down"></i></button><i class="fa-solid fa-table-list"></i> 現在値</h2>
+          </div>
+          <div class="panel-body">
+            <div class="monitor-table-wrap">
+              <table class="monitor-table">
+                <thead><tr><th scope="col">名称</th><th scope="col">読み出し</th><th scope="col">アドレス</th><th scope="col">値</th><th scope="col">取得時刻</th><th scope="col">状態</th></tr></thead>
+                <tbody id="currentValues"></tbody>
+              </table>
+            </div>
+            <p id="currentValuesEmpty" class="monitor-empty">接続後、最新の読み出し結果が表示されます。</p>
+          </div>
+        </section>
+
+        <section class="panel" data-panel="statistics">
+          <div class="section-head">
+            <h2><button type="button" class="panel-toggle" aria-expanded="true" title="折り畳む"><i class="fa-solid fa-chevron-down"></i></button><i class="fa-solid fa-calculator"></i> 統計（数値データの累積）</h2>
+          </div>
+          <div class="panel-body">
+            <div class="monitor-table-wrap">
+              <table class="monitor-table">
+                <thead><tr><th scope="col">名称</th><th scope="col">読み出し</th><th scope="col">アドレス</th><th scope="col">件数</th><th scope="col">最小</th><th scope="col">最大</th><th scope="col">平均</th></tr></thead>
+                <tbody id="statistics"></tbody>
+              </table>
+            </div>
+            <p id="statisticsEmpty" class="monitor-empty">接続後、数値データの統計が表示されます。</p>
+          </div>
+        </section>
+
+        <section class="panel" data-panel="trend">
+          <div class="section-head">
+            <h2><button type="button" class="panel-toggle" aria-expanded="true" title="折り畳む"><i class="fa-solid fa-chevron-down"></i></button><i class="fa-solid fa-chart-line"></i> トレンドグラフ</h2>
+            <button id="clearMonitorBtn" class="secondary" title="現在値・統計・グラフをクリア"><i class="fa-solid fa-eraser"></i><span>データクリア</span></button>
+          </div>
+          <div class="panel-body">
+            <div id="trendLegend" class="trend-legend hidden"></div>
+            <div id="trendArea" class="trend-area">
+              <p class="trend-empty">接続後、数値データがここに表示されます。</p>
+            </div>
+          </div>
+        </section>
 
         <div class="panel console-panel" data-panel="console">
           <div class="section-head">
@@ -125,6 +163,7 @@
       </section>
     </div>
 
+    <script src="monitor.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

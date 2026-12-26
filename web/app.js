@@ -14,16 +14,17 @@ let api = null;
 let state = {
   config: { connection: {}, log_interval_sec: 1, log_points: [] },
   connected: false,
-  logging: false,
-  samples: [],
   console: [],
   serialPorts: [],
 };
 let mode = "tcp";
 let pollTimer = null;
+let refreshingRuntime = false;
+let monitorRevision = 0;
+let connectionRevision = 0;
 let autoSaveTimer = null;
 let isApplyingConfig = false;
-let isConnecting = false;
+let isChangingConnection = false;
 let noticeTimer = null;
 let currentAddressBase = 0;
 
@@ -79,9 +80,8 @@ function init() {
   $("disconnectBtn").addEventListener("click", disconnect);
   $("executeBtn").addEventListener("click", execute);
   $("addPointBtn").addEventListener("click", addPoint);
-  $("startLogBtn").addEventListener("click", startLogging);
-  $("stopLogBtn").addEventListener("click", stopLogging);
-  $("openPlotBtn").addEventListener("click", openPlot);
+  $("clearMonitorBtn").addEventListener("click", clearMonitor);
+  window.addEventListener("resize", () => renderTrend());
   $("clearConsoleBtn").addEventListener("click", clearConsole);
   $("functionSelect").addEventListener("change", syncWriteFields);
   document.addEventListener("keydown", (event) => {
@@ -100,6 +100,7 @@ function bindPanelToggles() {
     button.addEventListener("click", () => {
       const collapsed = panel.classList.toggle("panel-collapsed");
       button.setAttribute("aria-expanded", String(!collapsed));
+      if (!collapsed && panel.dataset.panel === "trend") renderTrend();
     });
   });
 }
@@ -143,22 +144,32 @@ async function loadState() {
   await refreshSerialPorts();
   renderPoints();
   renderConsole(state.console || []);
+  renderMonitor(response);
   updateButtons();
   updateConnectionSummary(connectionSummaryText());
   if (!pollTimer) pollTimer = setInterval(refreshRuntimeState, 700);
 }
 
 async function refreshRuntimeState() {
-  if (!api) return;
-  const response = await call("get_state");
-  if (!response.ok) return;
-  state.connected = response.connected;
-  state.demo = response.demo;
-  state.logging = response.logging;
-  state.console = response.console || [];
-  renderConsole(state.console);
-  updateButtons();
-  updateConnectionSummary(connectionSummaryText());
+  if (!api || refreshingRuntime) return;
+  refreshingRuntime = true;
+  const revision = monitorRevision;
+  const connection = connectionRevision;
+  try {
+    const response = await call("get_state");
+    if (!response.ok) return;
+    if (connection === connectionRevision && !isChangingConnection) {
+      state.connected = response.connected;
+      state.demo = response.demo;
+    }
+    state.console = response.console || [];
+    if (revision === monitorRevision) renderMonitor(response);
+    renderConsole(state.console);
+    updateButtons();
+    updateConnectionSummary(connectionSummaryText());
+  } finally {
+    refreshingRuntime = false;
+  }
 }
 
 function applyConfig(config) {
@@ -321,18 +332,18 @@ async function saveConfig(options = {}) {
 }
 
 async function connect(demo = false) {
-  if (!api || state.connected || isConnecting) return;
-  isConnecting = true;
+  if (!api || state.connected || isChangingConnection) return;
+  isChangingConnection = true;
+  connectionRevision++;
   updateButtons();
   try {
-    let response;
-    if (demo) {
-      response = await call("connect_demo");
-    } else {
-      const config = collectConfig();
-      await call("save_config", config);
-      response = await call("connect", config.connection);
-    }
+    clearTimeout(autoSaveTimer);
+    const config = collectConfig();
+    const saved = await call("save_config", config);
+    if (!saved.ok) return setStatus(saved.error, true);
+    state.config = saved.config;
+    $("settingsHint").textContent = "保存済み";
+    const response = demo ? await call("connect_demo") : await call("connect", config.connection);
     if (!response.ok) return setStatus(response.error, true);
     state.connected = true;
     state.demo = demo;
@@ -342,20 +353,29 @@ async function connect(demo = false) {
   } catch (error) {
     setStatus(error.message, true);
   } finally {
-    isConnecting = false;
+    isChangingConnection = false;
     updateButtons();
   }
 }
 
 async function disconnect() {
-  const response = await call("disconnect");
-  if (!response.ok) return setStatus(response.error, true);
-  state.connected = false;
-  state.demo = false;
-  state.logging = false;
-  updateConnectionSummary("未接続");
-  showNotice("切断しました。", "success");
+  if (!api || !state.connected || isChangingConnection) return;
+  isChangingConnection = true;
+  connectionRevision++;
   updateButtons();
+  try {
+    const response = await call("disconnect");
+    if (!response.ok) return setStatus(response.error, true);
+    state.connected = false;
+    state.demo = false;
+    updateConnectionSummary("未接続");
+    showNotice("切断しました。", "success");
+  } catch (error) {
+    setStatus(error.message, true);
+  } finally {
+    isChangingConnection = false;
+    updateButtons();
+  }
 }
 
 async function execute() {
@@ -385,20 +405,26 @@ function renderExecuteResult(request, result) {
     return;
   }
   const display = (v) => (typeof v === "boolean" ? (v ? "1" : "0") : String(v));
-  const isWrite = !readFunctions.has(request.function);
-  if (isWrite) {
-    box.innerHTML = `<div class="result-write"><i class="fa-solid fa-circle-check"></i> 書き込み完了：${escapeHtml(values.map(display).join(", "))}</div>`;
-    box.classList.remove("hidden");
-    return;
+  if (readFunctions.has(request.function)) {
+    const start = parseInteger(request.address);
+    const cards = values.map((value, index) => {
+      const address = Number.isFinite(start) ? start + index : index;
+      return `<li class="result-card">
+        <span class="result-address">アドレス ${address}</span>
+        <strong class="result-value">${escapeHtml(display(value))}</strong>
+      </li>`;
+    }).join("");
+    box.innerHTML = `
+      <div class="result-heading"><h3>読み出し結果</h3><span>${values.length}点</span></div>
+      ${cards ? `<ul class="result-grid" aria-label="読み出した値" tabindex="0">${cards}</ul>` : ""}
+    `;
+  } else {
+    const written = escapeHtml(values.map(display).join(", "));
+    box.innerHTML = `
+      <div class="result-heading"><h3><i class="fa-solid fa-circle-check" aria-hidden="true"></i> 書き込み完了</h3></div>
+      ${written ? `<div class="result-written"><span>書き込み値</span><strong class="result-value">${written}</strong></div>` : ""}
+    `;
   }
-  const start = parseInteger(request.address);
-  const rows = values
-    .map((v, i) => {
-      const addr = Number.isFinite(start) ? start + i : i;
-      return `<tr><td>${addr}</td><td>${escapeHtml(display(v))}</td></tr>`;
-    })
-    .join("");
-  box.innerHTML = `<table class="result-table"><thead><tr><th>アドレス</th><th>値</th></tr></thead><tbody>${rows}</tbody></table>`;
   box.classList.remove("hidden");
 }
 
@@ -457,26 +483,20 @@ function addPoint() {
   scheduleAutoSave();
 }
 
-async function startLogging() {
-  const response = await call("start_logging", collectConfig());
-  if (!response.ok) return setStatus(response.error, true);
-  state.logging = true;
-  showNotice("ロギングを開始しました。CSV は logs フォルダへ保存されます。", "success");
-  updateButtons();
-}
-
-async function stopLogging() {
-  const response = await call("stop_logging");
-  if (!response.ok) return setStatus(response.error, true);
-  state.logging = false;
-  showNotice("ロギングを停止しました。", "success");
-  updateButtons();
-}
-
-async function openPlot() {
-  if (!api) return setStatus("プロットはデスクトップ起動時に表示できます。", true);
-  const response = await call("open_plot_window");
-  if (!response.ok) setStatus(response.error || "プロットウィンドウを開けませんでした。", true);
+async function clearMonitor() {
+  if (!api) return;
+  const button = $("clearMonitorBtn");
+  button.disabled = true;
+  try {
+    const response = await call("clear_samples");
+    if (!response.ok) return setStatus(response.error, true);
+    monitorRevision++;
+    renderMonitor({});
+  } catch (error) {
+    setStatus(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function clearConsole() {
@@ -502,12 +522,10 @@ function renderConsole(rows) {
 }
 
 function updateButtons() {
-  $("connectBtn").disabled = state.connected || isConnecting;
-  $("connectDemoBtn").disabled = state.connected || isConnecting;
-  $("disconnectBtn").disabled = !state.connected;
-  $("executeBtn").disabled = !state.connected;
-  $("startLogBtn").disabled = !state.connected || state.logging;
-  $("stopLogBtn").disabled = !state.logging;
+  $("connectBtn").disabled = state.connected || isChangingConnection;
+  $("connectDemoBtn").disabled = state.connected || isChangingConnection;
+  $("disconnectBtn").disabled = !state.connected || isChangingConnection;
+  $("executeBtn").disabled = !state.connected || isChangingConnection;
 }
 
 function connectionSummaryText() {

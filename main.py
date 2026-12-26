@@ -4,6 +4,7 @@ import argparse
 import csv
 import ipaddress
 import json
+import math
 import re
 import sys
 import threading
@@ -144,28 +145,36 @@ class DemoClient:
 class ModbusBridge:
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._connection_lock = threading.Lock()
         self._client: Any | None = None
         self._connected_config: ConnectionConfig | None = None
         self._config = self._load_config()
-        self._logging = False
+        self._log_stop = threading.Event()
         self._log_thread: threading.Thread | None = None
-        self._latest_samples: list[dict[str, Any]] = []
+        self._samples: deque[dict[str, Any]] = deque(maxlen=1000)
+        self._current_values: dict[str, dict[str, Any]] = {}
+        self._statistics: dict[tuple[str, str, int], dict[str, Any]] = {}
         self._console: deque[dict[str, str]] = deque(maxlen=1000)
-        self._plot_window: Any | None = None
         LOG_DIR.mkdir(exist_ok=True)
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             connected = self._client is not None
             demo = isinstance(self._client, DemoClient)
+            samples = list(self._samples)
+            current_values = list(self._current_values.values())
+            statistics = [row.copy() for row in self._statistics.values()]
+            log_thread = self._log_thread
         return {
             "ok": True,
             "config": self._config_to_dict(self._config),
             "connected": connected,
             "demo": demo,
-            "logging": self._logging,
+            "logging": bool(log_thread and log_thread.is_alive()),
             "logDir": str(LOG_DIR),
-            "samples": self._latest_samples[-300:],
+            "samples": samples,
+            "currentValues": current_values,
+            "statistics": statistics,
             "console": list(self._console)[-300:],
         }
 
@@ -203,38 +212,46 @@ class ModbusBridge:
             return {"ok": False, "error": str(exc)}
 
     def connect(self, payload: dict[str, Any]) -> dict[str, Any]:
-        try:
-            config = self._parse_connection(payload)
-            client = self._create_client(config)
-            if not client.connect():
-                self._append_console("ERROR", "接続できませんでした。")
-                return {"ok": False, "error": "Modbus機器に接続できませんでした。設定と配線を確認してください。"}
-            with self._lock:
-                self._close_client()
-                self._client = client
-                self._connected_config = config
-                self._config.connection = config
-            self._append_console("INFO", f"接続: {self._connection_label(config)}")
-            return {"ok": True, "message": self._connection_label(config)}
-        except Exception as exc:
-            self._append_console("ERROR", f"接続エラー: {exc}")
-            return {"ok": False, "error": str(exc)}
-
-    def connect_demo(self) -> dict[str, Any]:
-        with self._lock:
+        with self._connection_lock:
             if self._client is not None:
                 return {"ok": False, "error": "現在の接続を切断してください。"}
-            self._client = DemoClient()
-            self._connected_config = ConnectionConfig(mode="demo")
+            try:
+                config = self._parse_connection(payload)
+                client = self._create_client(config)
+                if not client.connect():
+                    self._append_console("ERROR", "接続できませんでした。")
+                    return {"ok": False, "error": "Modbus機器に接続できませんでした。設定と配線を確認してください。"}
+                with self._lock:
+                    self._client = client
+                    self._connected_config = config
+                    self._config.connection = config
+                self._append_console("INFO", f"接続: {self._connection_label(config)}")
+                self._start_logging()
+                return {"ok": True, "message": self._connection_label(config)}
+            except Exception as exc:
+                with self._lock:
+                    self._close_client()
+                self._append_console("ERROR", f"接続エラー: {exc}")
+                return {"ok": False, "error": str(exc)}
+
+    def connect_demo(self) -> dict[str, Any]:
+        with self._connection_lock:
+            if self._client is not None:
+                return {"ok": False, "error": "現在の接続を切断してください。"}
+            with self._lock:
+                self._client = DemoClient()
+                self._connected_config = ConnectionConfig(mode="demo")
             self._append_console("INFO", "デモ接続しました。")
-        return {"ok": True}
+            self._start_logging()
+            return {"ok": True}
 
     def disconnect(self) -> dict[str, Any]:
-        self.stop_logging()
-        with self._lock:
-            self._close_client()
-        self._append_console("INFO", "切断しました。")
-        return {"ok": True}
+        with self._connection_lock:
+            self._stop_logging()
+            with self._lock:
+                self._close_client()
+            self._append_console("INFO", "切断しました。")
+            return {"ok": True}
 
     def execute(self, request: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -250,103 +267,81 @@ class ModbusBridge:
             self._append_console("ERROR", str(exc))
             return {"ok": False, "error": str(exc)}
 
-    def start_logging(self, payload: dict[str, Any]) -> dict[str, Any]:
-        saved = self.save_config(payload)
-        if not saved.get("ok"):
-            return saved
-        if self._client is None:
-            return {"ok": False, "error": "先に接続してください。"}
-        if self._logging:
-            return {"ok": True}
-        self._logging = True
-        self._log_thread = threading.Thread(target=self._logging_loop, daemon=True)
-        self._log_thread.start()
-        self._append_console("INFO", "ロギングを開始しました。")
-        return {"ok": True}
+    def _start_logging(self) -> None:
+        self._log_stop.clear()
+        thread = threading.Thread(target=self._logging_loop, daemon=True)
+        thread.start()
+        self._log_thread = thread
 
-    def stop_logging(self) -> dict[str, Any]:
-        self._logging = False
+    def _stop_logging(self) -> None:
+        self._log_stop.set()
         thread = self._log_thread
-        if thread and thread.is_alive():
-            thread.join(timeout=2.0)
-        self._log_thread = None
-        self._append_console("INFO", "ロギングを停止しました。")
-        return {"ok": True}
+        if thread is not None:
+            thread.join()
+            self._log_thread = None
+            self._append_console("INFO", "ロギングを停止しました。")
 
     def clear_samples(self) -> dict[str, Any]:
-        self._latest_samples.clear()
+        with self._lock:
+            self._samples.clear()
+            self._current_values.clear()
+            self._statistics.clear()
         return {"ok": True}
 
     def clear_console(self) -> dict[str, Any]:
         self._console.clear()
         return {"ok": True}
 
-    def open_plot_window(self) -> dict[str, Any]:
-        if webview is None:
-            return {"ok": False, "error": "webview が初期化されていません。"}
-        if self._plot_window is not None:
-            try:
-                self._plot_window.show()
-                return {"ok": True}
-            except Exception:
-                self._plot_window = None
-        try:
-            plot_url = (APP_DIR / "web" / "plot.html").as_uri() + "#desktop=1"
-            window = webview.create_window(
-                f"プロット - Modbus Master v{APP_VERSION}",
-                url=plot_url,
-                js_api=self,
-                width=1100,
-                height=600,
-                min_size=(1100, 600),
-            )
-            self._plot_window = window
-            window.events.closed += self._on_plot_closed
-            return {"ok": True}
-        except Exception as exc:
-            self._plot_window = None
-            return {"ok": False, "error": str(exc)}
-
-    def _on_plot_closed(self) -> None:
-        self._plot_window = None
-
     def shutdown(self) -> None:
-        """アプリ終了時にロギング停止・プロット閉鎖・接続切断を保証する。"""
-        try:
-            self.stop_logging()
-        except Exception:
-            pass
-        window = self._plot_window
-        self._plot_window = None
-        if window is not None:
-            try:
-                window.destroy()
-            except Exception:
-                pass
-        with self._lock:
-            self._close_client()
-        self._append_console("INFO", "終了処理: 接続を切断しました。")
+        """アプリ終了時にロギング停止・接続切断を保証する。"""
+        self.disconnect()
 
     def _logging_loop(self) -> None:
-        path = LOG_DIR / f"modbus_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        path = LOG_DIR / f"modbus_log_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.csv"
         fields = ["timestamp", "point_id", "name", "function", "address", "value", "status"]
-        with path.open("a", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            writer.writeheader()
-            while self._logging:
-                started = time.monotonic()
-                rows = self._poll_log_points()
-                for row in rows:
-                    writer.writerow({key: row.get(key, "") for key in fields})
-                handle.flush()
-                self._latest_samples.extend(rows)
-                self._latest_samples = self._latest_samples[-1000:]
-                delay = max(0.05, float(self._config.log_interval_sec) - (time.monotonic() - started))
-                time.sleep(delay)
+        try:
+            with path.open("x", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                self._append_console("INFO", f"ロギングを開始しました: {path.name}")
+                while not self._log_stop.is_set():
+                    started = time.monotonic()
+                    rows = self._poll_log_points()
+                    for row in rows:
+                        writer.writerow({key: row.get(key, "") for key in fields})
+                    handle.flush()
+                    self._record_samples(rows)
+                    delay = max(0.05, float(self._config.log_interval_sec) - (time.monotonic() - started))
+                    self._log_stop.wait(delay)
+        except Exception as exc:
+            self._append_console("ERROR", f"ロギングエラー: {exc}")
+
+    def _record_samples(self, rows: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._samples.extend(rows)
+            for row in rows:
+                point_id = row["point_id"]
+                self._current_values[point_id] = row
+                for offset, value in enumerate(row["numeric_values"]):
+                    if value is None:
+                        continue
+                    address = row["address"] + offset
+                    key = (point_id, row["function"], address)
+                    stats = self._statistics.setdefault(key, {
+                        "name": row["name"], "function": row["function"], "address": address,
+                        "count": 0, "min": value, "max": value, "mean": value,
+                    })
+                    stats["name"] = row["name"]
+                    stats["count"] += 1
+                    stats["min"] = min(stats["min"], value)
+                    stats["max"] = max(stats["max"], value)
+                    stats["mean"] += (value - stats["mean"]) / stats["count"]
 
     def _poll_log_points(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for point in [p for p in self._config.log_points if p.enabled]:
+            if self._log_stop.is_set():
+                break
             row = {
                 "timestamp": datetime.now().isoformat(timespec="milliseconds"),
                 "point_id": point.id,
@@ -355,6 +350,7 @@ class ModbusBridge:
                 "address": point.address,
                 "value": "",
                 "status": "ok",
+                "numeric_values": [],
             }
             try:
                 request = {
@@ -370,6 +366,10 @@ class ModbusBridge:
                 values = result.get("values", [])
                 scaled_values = self._scale_values(values, point.scale)
                 row["value"] = ",".join(str(v) for v in scaled_values)
+                row["numeric_values"] = [
+                    v if type(v) in (int, float) and math.isfinite(v) else None
+                    for v in scaled_values
+                ]
                 self._append_console("DATA", f"{point.name}: {row['value']}")
             except Exception as exc:
                 row["status"] = str(exc)
@@ -485,7 +485,7 @@ class ModbusBridge:
             2147418112,
         )
         interval = float(payload.get("log_interval_sec", payload.get("logIntervalSec", 1.0)))
-        if interval < 0.1:
+        if not math.isfinite(interval) or interval < 0.1:
             raise ValueError("ロギング周期は 0.1 秒以上にしてください。")
         points = []
         for item in payload.get("log_points", payload.get("logPoints", [])):
