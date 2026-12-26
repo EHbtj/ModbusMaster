@@ -32,6 +32,7 @@ let state = {
 };
 let mode = "tcp";
 let pollTimer = null;
+let pollIntervalMs = null;
 let refreshingRuntime = false;
 let monitorRevision = 0;
 let connectionRevision = 0;
@@ -164,7 +165,15 @@ async function loadState() {
   renderMonitor(response);
   updateButtons();
   updateConnectionSummary(connectionSummaryText());
-  if (!pollTimer) pollTimer = setInterval(refreshRuntimeState, 700);
+  updateRuntimePolling();
+}
+
+function updateRuntimePolling() {
+  const intervalMs = Math.min(700, Math.round((state.config.log_interval_sec ?? 1) * 1000));
+  if (pollIntervalMs === intervalMs) return;
+  clearInterval(pollTimer);
+  pollTimer = setInterval(refreshRuntimeState, intervalMs);
+  pollIntervalMs = intervalMs;
 }
 
 async function refreshRuntimeState() {
@@ -342,6 +351,7 @@ async function saveConfig(options = {}) {
     return;
   }
   state.config = response.config;
+  updateRuntimePolling();
   currentAddressBase = Number(response.config.address_base ?? 0);
   updateAddressHints();
   $("settingsHint").textContent = "保存済み";
@@ -359,6 +369,7 @@ async function connect(demo = false) {
     const saved = await call("save_config", config);
     if (!saved.ok) return setStatus(saved.error, true);
     state.config = saved.config;
+    updateRuntimePolling();
     $("settingsHint").textContent = "保存済み";
     const response = demo ? await call("connect_demo") : await call("connect", config.connection);
     if (!response.ok) return setStatus(response.error, true);
