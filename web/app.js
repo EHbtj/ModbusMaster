@@ -10,6 +10,19 @@ const functions = [
 ];
 
 const readFunctions = new Set(functions.slice(0, 4).map(([id]) => id));
+const registerReads = new Set(["read_holding_registers", "read_input_registers"]);
+const registerFormats = [
+  ["uint16", "16ビット 符号なし (DEC)"],
+  ["int16", "16ビット 符号付き (DEC)"],
+  ["hex16", "16ビット (HEX)"],
+  ["uint32", "32ビット 符号なし (DEC)"],
+  ["int32", "32ビット 符号付き (DEC)"],
+  ["hex32", "32ビット (HEX)"],
+  ["float32", "32ビット 浮動小数点"],
+];
+const registerWordOrders = [["high_first", "上位ワード先行"], ["low_first", "下位ワード先行"]];
+const resultFormats = new Map();
+let activeConnectionKey = null;
 let api = null;
 let state = {
   config: { connection: {}, log_interval_sec: 1, log_points: [] },
@@ -114,6 +127,10 @@ function bindAutoSave() {
   $("addressBase").addEventListener("input", rebaseVisibleAddresses);
   $("points").addEventListener("input", scheduleAutoSave);
   $("points").addEventListener("change", scheduleAutoSave);
+  $("points").addEventListener("change", (event) => {
+    const row = event.target.closest(".point-row");
+    if (row) syncPointFormat(row);
+  });
 }
 
 function waitForApi() {
@@ -347,6 +364,12 @@ async function connect(demo = false) {
     if (!response.ok) return setStatus(response.error, true);
     state.connected = true;
     state.demo = demo;
+    const connection = saved.config.connection;
+    activeConnectionKey = demo ? ["demo"] : [
+      connection.mode, connection.slave,
+      ...(connection.mode === "tcp" ? [connection.host, connection.port] :
+        [connection.serial_port, connection.baudrate, connection.bytesize, connection.parity, connection.stopbits]),
+    ];
     if (demo) $("settingsModal").classList.add("hidden");
     updateConnectionSummary(demo ? connectionSummaryText() : response.message);
     showNotice(demo ? "デモ接続しました。" : "接続しました。", "success");
@@ -385,10 +408,13 @@ async function execute() {
     count: Number($("count").value),
     values: $("values").value,
   };
+  const readKey = JSON.stringify([
+    activeConnectionKey, state.config.address_base, request.function, parseInteger(request.address), request.count,
+  ]);
   const response = await call("execute", request);
   if (response.ok) {
     showNotice("実行しました。", "success");
-    renderExecuteResult(request, response.result);
+    renderExecuteResult(request, response.result, readKey);
   } else {
     setStatus(response.error, true);
     renderExecuteResult(request, null);
@@ -396,7 +422,31 @@ async function execute() {
   await refreshRuntimeState();
 }
 
-function renderExecuteResult(request, result) {
+function formatOptions(options, selected, allowWide = true) {
+  return options.map(([value, label]) =>
+    `<option value="${value}" ${value === selected ? "selected" : ""} ${!allowWide && value.endsWith("32") ? "disabled" : ""}>${label}</option>`
+  ).join("");
+}
+
+function registerDisplay(words, index, format, wordOrder) {
+  const wide = format.endsWith("32");
+  const bits = wide ? 32 : 16;
+  let raw = words[index];
+  if (wide) {
+    const [first, second] = words.slice(index, index + 2);
+    raw = wordOrder === "low_first" ? second * 65536 + first : first * 65536 + second;
+  }
+  if (format.startsWith("hex")) return "0x" + raw.toString(16).toUpperCase().padStart(bits / 4, "0");
+  if (format === "float32") {
+    const view = new DataView(new ArrayBuffer(4));
+    view.setUint32(0, raw);
+    const value = view.getFloat32(0);
+    return Number.isFinite(value) ? String(Number(value.toPrecision(9))) : String(value);
+  }
+  return String(format.startsWith("int") && raw >= 2 ** (bits - 1) ? raw - 2 ** bits : raw);
+}
+
+function renderExecuteResult(request, result, readKey) {
   const box = $("executeResult");
   const values = result && Array.isArray(result.values) ? result.values : null;
   if (!values) {
@@ -407,8 +457,23 @@ function renderExecuteResult(request, result) {
   const display = (v) => (typeof v === "boolean" ? (v ? "1" : "0") : String(v));
   if (readFunctions.has(request.function)) {
     const start = parseInteger(request.address);
+    const isRegister = registerReads.has(request.function);
+    const saved = resultFormats.get(readKey) || new Map();
     const cards = values.map((value, index) => {
       const address = Number.isFinite(start) ? start + index : index;
+      if (isRegister) {
+        const allowWide = index + 1 < values.length;
+        const preferred = saved.get(index);
+        const format = !allowWide && preferred?.format.endsWith("32") ? "uint16" : preferred?.format ?? "uint16";
+        const order = preferred?.order ?? "high_first";
+        const wide = format.endsWith("32");
+        return `<li class="result-card">
+          <span class="result-address">アドレス ${address}${wide ? `–${address + 1}` : ""}</span>
+          <strong class="result-value">${escapeHtml(registerDisplay(values, index, format, order))}</strong>
+          <select class="result-format" aria-label="アドレス ${address} の表示形式">${formatOptions(registerFormats, format, allowWide)}</select>
+          <select class="result-order${wide ? "" : " hidden"}" aria-label="アドレス ${address} のワード順">${formatOptions(registerWordOrders, order)}</select>
+        </li>`;
+      }
       return `<li class="result-card">
         <span class="result-address">アドレス ${address}</span>
         <strong class="result-value">${escapeHtml(display(value))}</strong>
@@ -418,6 +483,21 @@ function renderExecuteResult(request, result) {
       <div class="result-heading"><h3>読み出し結果</h3><span>${values.length}点</span></div>
       ${cards ? `<ul class="result-grid" aria-label="読み出した値" tabindex="0">${cards}</ul>` : ""}
     `;
+    if (isRegister) {
+      box.querySelectorAll(".result-card").forEach((card, index) => {
+        const format = card.querySelector(".result-format");
+        const order = card.querySelector(".result-order");
+        card.addEventListener("change", () => {
+          saved.set(index, { format: format.value, order: order.value });
+          resultFormats.set(readKey, saved);
+          const wide = format.value.endsWith("32");
+          const address = start + index;
+          card.querySelector(".result-address").textContent = `アドレス ${address}${wide ? `–${address + 1}` : ""}`;
+          card.querySelector(".result-value").textContent = registerDisplay(values, index, format.value, order.value);
+          order.classList.toggle("hidden", !wide);
+        });
+      });
+    }
   } else {
     const written = escapeHtml(values.map(display).join(", "));
     box.innerHTML = `
@@ -438,6 +518,7 @@ function syncWriteFields() {
 function renderPoints() {
   const points = state.config.log_points || [];
   $("points").innerHTML = points.map(pointTemplate).join("");
+  $("points").querySelectorAll(".point-row").forEach(syncPointFormat);
   $("points").querySelectorAll("[data-remove]").forEach((button) => {
     button.addEventListener("click", () => {
       state.config.log_points = collectPoints().filter((point) => point.id !== button.dataset.remove);
@@ -448,17 +529,28 @@ function renderPoints() {
   updateAddressHints();
 }
 
+function syncPointFormat(row) {
+  const isRegister = registerReads.has(row.querySelector('[data-field="function"]').value);
+  const format = row.querySelector('[data-field="display_format"]');
+  format.classList.toggle("hidden", !isRegister);
+  row.querySelector('[data-field="word_order"]').classList.toggle("hidden", !isRegister || !format.value.endsWith("32"));
+}
+
 function pointTemplate(point) {
   const options = functions.slice(0, 4).map(([id, label]) => `<option value="${id}" ${id === point.function ? "selected" : ""}>${label}</option>`).join("");
   return `
-    <div class="point-row" data-id="${point.id}">
+    <div class="point-row" data-id="${escapeHtml(point.id)}">
       <input data-field="enabled" type="checkbox" ${point.enabled ? "checked" : ""} title="有効" />
       <input data-field="name" value="${escapeHtml(point.name)}" />
       <select data-field="function">${options}</select>
       <input data-field="address" value="${point.address}" />
       <input data-field="count" type="number" min="1" value="${point.count}" placeholder="例: 1" title="指定アドレスから連続して読み出す点数" />
       <input data-field="scale" type="number" step="any" value="${point.scale ?? 1}" placeholder="例: 0.1" title="読み出した数値に掛ける係数。例: 123 x 0.1 = 12.3" />
-      <button class="secondary icon-btn" data-remove="${point.id}" title="削除"><i class="fa-solid fa-trash-can"></i></button>
+      <div class="point-format">
+        <select data-field="display_format" aria-label="表示形式">${formatOptions(registerFormats, point.display_format ?? "uint16")}</select>
+        <select data-field="word_order" aria-label="ワード順">${formatOptions(registerWordOrders, point.word_order ?? "high_first")}</select>
+      </div>
+      <button class="secondary icon-btn" data-remove="${escapeHtml(point.id)}" title="削除"><i class="fa-solid fa-trash-can"></i></button>
     </div>`;
 }
 
@@ -471,6 +563,8 @@ function collectPoints() {
     address: row.querySelector('[data-field="address"]').value.trim(),
     count: Number(row.querySelector('[data-field="count"]').value),
     scale: Number(row.querySelector('[data-field="scale"]').value || 1),
+    display_format: row.querySelector('[data-field="display_format"]').value,
+    word_order: row.querySelector('[data-field="word_order"]').value,
   }));
 }
 

@@ -7,12 +7,14 @@ let trendLegendKey = "";
 
 function renderMonitor({ currentValues = [], statistics = [], samples = [] }) {
   renderMonitorTable("currentValues", currentValues.map((row) => [
-    row.name, readFunctionLabel(row.function), row.address, row.value || "—",
+    row.name, readFunctionLabel(row.function), row.address, (row.display_value ?? row.value) || "—",
     row.timestamp.split("T")[1], row.status === "ok" ? "正常" : row.status,
   ]));
   renderMonitorTable("statistics", statistics.map((row) => [
     row.name, readFunctionLabel(row.function), row.address, row.count,
-    ...[row.min, row.max, row.mean].map((value) => statisticNumber.format(value)),
+    ...[row.min, row.max, row.mean].map((value) =>
+      value !== 0 && Math.abs(value) < 1e-6 ? value.toExponential(6) : statisticNumber.format(value)
+    ),
   ]));
   trendSamples = samples;
   renderTrend();

@@ -6,6 +6,7 @@ import ipaddress
 import json
 import math
 import re
+import struct
 import sys
 import threading
 import time
@@ -27,6 +28,9 @@ APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / "logs"
+REGISTER_READS = {"read_holding_registers", "read_input_registers"}
+REGISTER_FORMATS = {"uint16", "int16", "hex16", "uint32", "int32", "hex32", "float32"}
+WORD_ORDERS = {"high_first", "low_first"}
 
 
 def _read_app_version() -> str:
@@ -93,6 +97,14 @@ class LogPoint:
     count: int = 1
     scale: float = 1.0
     enabled: bool = True
+    display_format: str = "uint16"
+    word_order: str = "high_first"
+
+    def monitor_key(self) -> tuple[Any, ...]:
+        display_format = self.display_format if self.function in REGISTER_READS else "uint16"
+        value_type = {"hex16": "uint16", "hex32": "uint32"}.get(display_format, display_format)
+        order = self.word_order if value_type.endswith("32") else "high_first"
+        return self.function, self.address, self.count, self.scale, value_type, order
 
 
 @dataclass
@@ -202,12 +214,27 @@ class ModbusBridge:
 
     def save_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            self._config = self._parse_app_config(payload)
-            CONFIG_PATH.write_text(
-                json.dumps(self._config_to_dict(self._config), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            return {"ok": True, "config": self._config_to_dict(self._config)}
+            config = self._parse_app_config(payload)
+            data = self._config_to_dict(config)
+            with self._lock:
+                CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                previous = {point.id: point.monitor_key() for point in self._config.log_points}
+                current = {point.id: point.monitor_key() for point in config.log_points}
+                changed = {point_id for point_id, key in previous.items() if current.get(point_id) != key}
+                if config.address_base != self._config.address_base:
+                    changed.update(previous)
+                if changed:
+                    self._samples = deque(
+                        (row for row in self._samples if row["point_id"] not in changed),
+                        maxlen=self._samples.maxlen,
+                    )
+                    for point_id in changed:
+                        self._current_values.pop(point_id, None)
+                    self._statistics = {
+                        key: stats for key, stats in self._statistics.items() if key[0] not in changed
+                    }
+                self._config = config
+            return {"ok": True, "config": data}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -318,6 +345,13 @@ class ModbusBridge:
 
     def _record_samples(self, rows: list[dict[str, Any]]) -> None:
         with self._lock:
+            points = {point.id: point for point in self._config.log_points if point.enabled}
+            rows = [
+                row for row in rows
+                if row["point_id"] in points and row["_point"] == points[row["point_id"]]
+                and row["_address_base"] == self._config.address_base
+            ]
+            rows = [{key: value for key, value in row.items() if not key.startswith("_")} for row in rows]
             self._samples.extend(rows)
             for row in rows:
                 point_id = row["point_id"]
@@ -339,7 +373,8 @@ class ModbusBridge:
 
     def _poll_log_points(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for point in [p for p in self._config.log_points if p.enabled]:
+        config = self._config
+        for point in [p for p in config.log_points if p.enabled]:
             if self._log_stop.is_set():
                 break
             row = {
@@ -351,6 +386,8 @@ class ModbusBridge:
                 "value": "",
                 "status": "ok",
                 "numeric_values": [],
+                "_point": point,
+                "_address_base": config.address_base,
             }
             try:
                 request = {
@@ -370,12 +407,49 @@ class ModbusBridge:
                     v if type(v) in (int, float) and math.isfinite(v) else None
                     for v in scaled_values
                 ]
+                if point.function in REGISTER_READS and point.display_format != "uint16":
+                    display_value, numeric_values = self._register_monitor_values(point, values)
+                    row["display_value"] = display_value
+                    if point.display_format != "hex16":
+                        row["numeric_values"] = numeric_values
                 self._append_console("DATA", f"{point.name}: {row['value']}")
             except Exception as exc:
                 row["status"] = str(exc)
                 self._append_console("ERROR", f"{point.name}: {exc}")
             rows.append(row)
         return rows
+
+    def _register_monitor_values(self, point: LogPoint, words: list[int]) -> tuple[str, list[float | None]]:
+        display_format = point.display_format
+        width = 2 if display_format.endswith("32") else 1
+        bits = width * 16
+        labels = []
+        numeric_values: list[float | None] = [None] * len(words)
+        for offset in range(0, len(words), width):
+            raw = words[offset]
+            if width == 2:
+                if offset + 1 == len(words):
+                    labels.append("—（1ワード不足）")
+                    break
+                high, low = words[offset:offset + 2]
+                if point.word_order == "low_first":
+                    high, low = low, high
+                raw = (high << 16) | low
+            value = raw
+            if display_format == "float32":
+                value = struct.unpack(">f", raw.to_bytes(4, "big"))[0]
+            elif display_format.startswith("int") and raw >= 1 << (bits - 1):
+                value -= 1 << bits
+            scaled = value * point.scale
+            if math.isfinite(scaled):
+                numeric_values[offset] = scaled
+            if display_format.startswith("hex"):
+                labels.append(f"0x{raw:0{width * 4}X}")
+            elif math.isfinite(scaled):
+                labels.append(format(scaled, ".15g"))
+            else:
+                labels.append("NaN" if math.isnan(scaled) else ("∞" if scaled > 0 else "−∞"))
+        return ", ".join(labels), numeric_values
 
     def _execute_locked(self, client: Any, slave: int, request: dict[str, Any]) -> dict[str, Any]:
         function = str(request.get("function", "read_holding_registers"))
@@ -489,6 +563,8 @@ class ModbusBridge:
             raise ValueError("ロギング周期は 0.1 秒以上にしてください。")
         points = []
         for item in payload.get("log_points", payload.get("logPoints", [])):
+            display_format = str(item.get("display_format", "uint16"))
+            word_order = str(item.get("word_order", "high_first"))
             points.append(
                 LogPoint(
                     id=str(item.get("id") or f"p{len(points) + 1}"),
@@ -503,6 +579,8 @@ class ModbusBridge:
                     count=self._int(item.get("count", 1), "点数", 1, 125),
                     scale=float(item.get("scale", 1.0)),
                     enabled=bool(item.get("enabled", True)),
+                    display_format=display_format if display_format in REGISTER_FORMATS else "uint16",
+                    word_order=word_order if word_order in WORD_ORDERS else "high_first",
                 )
             )
         return AppConfig(
