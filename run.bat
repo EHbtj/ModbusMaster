@@ -1,4 +1,14 @@
 @echo off
-cd /d "%~dp0"
-python main.py
-pause
+setlocal
+cd /d "%~dp0" || exit /b 1
+
+if not exist ".venv\Scripts\python.exe" (
+  echo Run setup-venv.bat first.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+
+".venv\Scripts\python.exe" main.py
+set "APP_EXIT_CODE=%ERRORLEVEL%"
+if not defined NOPAUSE pause
+exit /b %APP_EXIT_CODE%

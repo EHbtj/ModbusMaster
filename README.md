@@ -6,6 +6,14 @@ Modbus TCP / RTU 対応の、Windows向けModbusマスタアプリです。通�
 
 [GitHub Releases](https://github.com/EHbtj/ModbusMaster/releases) から最新の配布ファイルをダウンロードしてください。ダウンロードしたファイルを展開し、`ModbusMaster.exe` を実行すると起動します。
 
+## ソースから起動する
+
+1. Windows に Python 3 をインストールします。
+2. `setup-venv.bat` を実行します。プロジェクト内に `.venv` を作成し、`requirements.txt` の依存関係をインストールします。
+3. `run.bat` を実行します。デバッグモードで起動する場合は `debug-mode.bat` を使います。
+
+依存関係を更新するには、`setup-venv.bat` を再実行します。既存の `.venv` がある場合は再利用します。
+
 ## 主な機能
 
 ### Modbus TCP / RTU 接続

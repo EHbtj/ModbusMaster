@@ -2,12 +2,17 @@
 setlocal
 cd /d "%~dp0"
 
+if not exist ".venv\Scripts\python.exe" (
+  echo Run setup-venv.bat first.
+  goto error
+)
+
 echo Installing runtime requirements...
-python -m pip install -r requirements.txt
+".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto error
 
 echo Ensuring PyInstaller...
-python -m pip install pyinstaller
+".venv\Scripts\python.exe" -m pip install pyinstaller
 if errorlevel 1 goto error
 
 echo Reading version from version.txt...
@@ -26,7 +31,7 @@ if exist dist\ModbusMaster.exe (
 )
 
 echo Building ModbusMaster folder...
-python -m PyInstaller --noconfirm --clean ModbusMaster.spec
+".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean ModbusMaster.spec
 if errorlevel 1 goto error
 
 copy /Y config.json dist\ModbusMaster\config.json >nul
