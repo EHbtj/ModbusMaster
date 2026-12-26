@@ -4,6 +4,7 @@ import argparse
 import csv
 import ipaddress
 import json
+import logging
 import math
 import re
 import struct
@@ -154,6 +155,38 @@ class DemoClient:
         pass
 
 
+@dataclass
+class Exchange:
+    number: int
+    attempt: int = 0
+    received: bytearray = field(default_factory=bytearray)
+    diagnostic: str = ""
+    incomplete: bool = False
+    disconnected: bool = False
+    thread_id: int | None = None
+
+    @property
+    def label(self) -> str:
+        return f"#{self.number} 試行 {self.attempt}"
+
+
+class FrameDiagnostics(logging.Handler):
+    def __init__(self, exchange: Exchange) -> None:
+        super().__init__()
+        self.exchange = exchange
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.thread != self.exchange.thread_id:
+            return
+        message = record.getMessage()
+        if "CRC check failed" in message:
+            self.exchange.diagnostic = "CRC 不一致"
+        elif "Skipping." in message or message.startswith(("Invalid Modbus protocol id", "Invalid Modbus length")):
+            self.exchange.diagnostic = message
+        elif any(detail in message for detail in ("Short frame", "not enough bytes", "wait for more data")):
+            self.exchange.incomplete = True
+
+
 class ModbusBridge:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -167,6 +200,8 @@ class ModbusBridge:
         self._current_values: dict[str, dict[str, Any]] = {}
         self._statistics: dict[tuple[str, str, int], dict[str, Any]] = {}
         self._console: deque[dict[str, str]] = deque(maxlen=1000)
+        self._request_number = 0
+        self._exchange: Exchange | None = None
         LOG_DIR.mkdir(exist_ok=True)
 
     def get_state(self) -> dict[str, Any]:
@@ -452,6 +487,38 @@ class ModbusBridge:
         return ", ".join(labels), numeric_values
 
     def _execute_locked(self, client: Any, slave: int, request: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(client, DemoClient):
+            return self._execute_request(client, slave, request)
+
+        self._request_number += 1
+        exchange = Exchange(self._request_number, thread_id=threading.get_ident())
+        self._exchange = exchange
+        logger = logging.getLogger("pymodbus.logging")
+        previous_level = logger.level
+        diagnostics = FrameDiagnostics(exchange)
+        logger.addHandler(diagnostics)
+        logger.setLevel(logging.DEBUG)
+        try:
+            result = self._execute_request(client, slave, request)
+        except Exception as exc:
+            if exchange.attempt:
+                reason = str(exc)
+                if reason.startswith("Modbus Error: [Input/Output] No response received"):
+                    reason = f"応答待ちタイムアウト ｜ {reason}"
+                self._finish_attempt(exchange, reason or type(exc).__name__)
+            else:
+                self._append_console("TX", f"#{exchange.number} 送信前に失敗 ｜ {exc}")
+            raise
+        else:
+            if exchange.attempt:
+                self._finish_attempt(exchange)
+            return result
+        finally:
+            logger.removeHandler(diagnostics)
+            logger.setLevel(previous_level)
+            self._exchange = None
+
+    def _execute_request(self, client: Any, slave: int, request: dict[str, Any]) -> dict[str, Any]:
         function = str(request.get("function", "read_holding_registers"))
         display_address = self._int(request.get("address"), "アドレス", 0, 2147483647)
         address = display_address - self._config.address_base
@@ -510,25 +577,44 @@ class ModbusBridge:
             raise RuntimeError("pymodbus が未インストールです。pip install -r requirements.txt を実行してください。") from exc
 
         if config.mode == "tcp":
-            return ModbusTcpClient(
+            client = ModbusTcpClient(
                 host=config.host,
                 port=config.port,
                 timeout=config.timeout,
-                trace_packet=self._trace_packet,
                 trace_connect=self._trace_connect,
             )
-        if config.mode == "rtu":
-            return ModbusSerialClient(
+        elif config.mode == "rtu":
+            client = ModbusSerialClient(
                 port=config.serial_port,
                 baudrate=config.baudrate,
                 bytesize=config.bytesize,
                 parity=config.parity,
                 stopbits=config.stopbits,
                 timeout=config.timeout,
-                trace_packet=self._trace_packet,
                 trace_connect=self._trace_connect,
             )
-        raise ValueError("通信方式は TCP または RTU を選択してください。")
+        else:
+            raise ValueError("通信方式は TCP または RTU を選択してください。")
+
+        if getattr(client, "_run_async", False):
+            factory = client._async_client_factory
+
+            def create_async_client() -> Any:
+                async_client = factory()
+                protocol = async_client.ctx
+                protocol.low_level_send = partial(self._observe_send, protocol.low_level_send, protocol)
+                protocol.data_received = partial(self._observe_receive, protocol.data_received)
+                return async_client
+
+            client._async_client_factory = create_async_client
+        else:
+            # PyModbus may cache send on its transaction manager during construction.
+            send = partial(self._observe_send, client.send, None)
+            client.send = send
+            if hasattr(client.transaction, "low_level_send"):
+                client.transaction.low_level_send = send
+            client.recv = partial(self._observe_recv, client.recv)
+        return client
 
     def _close_client(self) -> None:
         if self._client is not None:
@@ -634,12 +720,72 @@ class ModbusBridge:
                 raise
             return method(**kwargs, slave=slave)
 
-    def _trace_packet(self, sending: bool, data: bytes) -> bytes:
-        direction = "TX" if sending else "RX"
-        self._append_console(direction, self._hex(data))
+    def _observe_send(self, send: Any, protocol: Any, data: bytes, *args: Any, **kwargs: Any) -> Any:
+        exchange = self._exchange
+        if exchange is None:
+            return send(data, *args, **kwargs)
+        if exchange.attempt:
+            self._finish_attempt(exchange, "有効な応答を得られずタイムアウト、再試行")
+        exchange.attempt += 1
+        exchange.received.clear()
+        exchange.diagnostic = ""
+        exchange.incomplete = False
+        exchange.disconnected = False
+        exchange.thread_id = threading.get_ident()
+        payload = f"{len(data)} バイト ｜ {self._hex(data)}"
+        transport_ready = protocol is None or (protocol.transport and not protocol.transport.is_closing())
+        try:
+            count = send(data, *args, **kwargs)
+        except Exception as exc:
+            self._append_console("TX", f"{exchange.label} 送信失敗 ｜ {payload} ｜ {exc}")
+            raise
+        if not transport_ready:
+            status = "送信できませんでした（未接続）"
+        elif protocol is not None:
+            status = "送信バッファに登録"
+        elif isinstance(count, int) and count != len(data):
+            status = f"送信処理が受け付けたのは {count} バイト"
+        else:
+            status = "送信処理完了"
+        self._append_console("TX", f"{exchange.label} {status} ｜ {payload}")
+        return count
+
+    def _observe_receive(self, callback: Any, data: bytes) -> None:
+        self._record_received(data)
+        callback(data)
+
+    def _observe_recv(self, recv: Any, *args: Any, **kwargs: Any) -> bytes:
+        data = recv(*args, **kwargs)
+        self._record_received(data)
         return data
 
+    def _record_received(self, data: bytes) -> None:
+        exchange = self._exchange
+        if exchange is not None and exchange.attempt:
+            exchange.received.extend(data)
+        elif data:
+            self._append_console("RX", f"要求外の受信 ｜ {len(data)} バイト ｜ {self._hex(data)}")
+
+    def _finish_attempt(self, exchange: Exchange, error: str = "") -> None:
+        data = exchange.received
+        if error and exchange.disconnected:
+            error = f"通信ポート切断 ｜ {error}"
+        if not error:
+            status = "正常応答"
+        elif not data:
+            status = f"受信データなし ｜ {error}"
+        elif exchange.diagnostic:
+            status = f"{exchange.diagnostic} ｜ {error}"
+        elif exchange.incomplete:
+            status = f"フレームの一部を受信 ｜ {error}"
+        else:
+            status = f"応答処理失敗 ｜ {error}"
+        self._append_console("RX", f"{exchange.label} {len(data)} バイト ｜ {self._hex(data)} ｜ {status}")
+
     def _trace_connect(self, connected: bool) -> None:
+        exchange = self._exchange
+        if not connected and exchange is not None and exchange.attempt:
+            exchange.disconnected = True
         self._append_console("INFO", "通信ポート接続" if connected else "通信ポート切断")
 
     def _append_console(self, kind: str, message: str) -> None:
@@ -668,9 +814,9 @@ class ModbusBridge:
             return f"書き込み完了 アドレス={address} 値={values}"
         return f"読み出し アドレス={address} 値={values}"
 
-    def _hex(self, data: bytes) -> str:
+    def _hex(self, data: bytes | bytearray) -> str:
         if not data:
-            return "(empty)"
+            return "データなし"
         return " ".join(f"{byte:02X}" for byte in data)
 
     def _config_to_dict(self, config: AppConfig) -> dict[str, Any]:
