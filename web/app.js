@@ -23,6 +23,7 @@ let mode = "tcp";
 let pollTimer = null;
 let autoSaveTimer = null;
 let isApplyingConfig = false;
+let isConnecting = false;
 let noticeTimer = null;
 let currentAddressBase = 0;
 
@@ -73,7 +74,8 @@ function init() {
   });
   document.querySelectorAll("[data-close-settings]").forEach((el) => el.addEventListener("click", closeSettings));
   $("settingsBtn").addEventListener("click", openSettings);
-  $("connectBtn").addEventListener("click", connect);
+  $("connectBtn").addEventListener("click", () => connect());
+  $("connectDemoBtn").addEventListener("click", () => connect(true));
   $("disconnectBtn").addEventListener("click", disconnect);
   $("executeBtn").addEventListener("click", execute);
   $("addPointBtn").addEventListener("click", addPoint);
@@ -151,6 +153,7 @@ async function refreshRuntimeState() {
   const response = await call("get_state");
   if (!response.ok) return;
   state.connected = response.connected;
+  state.demo = response.demo;
   state.logging = response.logging;
   state.console = response.console || [];
   renderConsole(state.console);
@@ -317,21 +320,38 @@ async function saveConfig(options = {}) {
   if (!options.quiet) showNotice("設定を保存しました。", "success");
 }
 
-async function connect() {
-  const config = collectConfig();
-  await call("save_config", config);
-  const response = await call("connect", config.connection);
-  if (!response.ok) return setStatus(response.error, true);
-  state.connected = true;
-  updateConnectionSummary(response.message);
-  showNotice("接続しました。", "success");
+async function connect(demo = false) {
+  if (!api || state.connected || isConnecting) return;
+  isConnecting = true;
   updateButtons();
+  try {
+    let response;
+    if (demo) {
+      response = await call("connect_demo");
+    } else {
+      const config = collectConfig();
+      await call("save_config", config);
+      response = await call("connect", config.connection);
+    }
+    if (!response.ok) return setStatus(response.error, true);
+    state.connected = true;
+    state.demo = demo;
+    if (demo) $("settingsModal").classList.add("hidden");
+    updateConnectionSummary(demo ? connectionSummaryText() : response.message);
+    showNotice(demo ? "デモ接続しました。" : "接続しました。", "success");
+  } catch (error) {
+    setStatus(error.message, true);
+  } finally {
+    isConnecting = false;
+    updateButtons();
+  }
 }
 
 async function disconnect() {
   const response = await call("disconnect");
   if (!response.ok) return setStatus(response.error, true);
   state.connected = false;
+  state.demo = false;
   state.logging = false;
   updateConnectionSummary("未接続");
   showNotice("切断しました。", "success");
@@ -482,7 +502,8 @@ function renderConsole(rows) {
 }
 
 function updateButtons() {
-  $("connectBtn").disabled = state.connected;
+  $("connectBtn").disabled = state.connected || isConnecting;
+  $("connectDemoBtn").disabled = state.connected || isConnecting;
   $("disconnectBtn").disabled = !state.connected;
   $("executeBtn").disabled = !state.connected;
   $("startLogBtn").disabled = !state.connected || state.logging;
@@ -491,6 +512,7 @@ function updateButtons() {
 
 function connectionSummaryText() {
   if (!state.connected) return "未接続";
+  if (state.demo) return "デモ接続中";
   const c = state.config?.connection || {};
   if (c.mode === "rtu") return `RTU ${c.serial_port || "COM"} / Slave ${c.slave ?? 1}`;
   return `TCP ${c.host || "127.0.0.1"}:${c.port || 502} / Slave ${c.slave ?? 1}`;

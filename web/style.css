@@ -514,6 +514,12 @@ select {
   margin-bottom: 14px;
 }
 
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 14px;
+}
+
 .tabs {
   margin-bottom: 14px;
 }

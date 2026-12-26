@@ -11,7 +11,9 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 try:
@@ -100,6 +102,45 @@ class AppConfig:
     log_points: list[LogPoint] = field(default_factory=list)
 
 
+class DemoClient:
+    def __init__(self) -> None:
+        coils: dict[int, bool] = {}
+        registers: dict[int, int] = {}
+        self._started_at = time.monotonic()
+        self.read_coils = partial(self._read, coils, "bits")
+        self.read_discrete_inputs = partial(self._read, {}, "bits", changing=True)
+        self.read_holding_registers = partial(self._read, registers, "registers")
+        self.read_input_registers = partial(self._read, {}, "registers", changing=True)
+        self.write_coil = partial(self._write_one, coils)
+        self.write_register = partial(self._write_one, registers)
+        self.write_coils = partial(self._write_many, coils)
+        self.write_registers = partial(self._write_many, registers)
+
+    def _read(self, memory, field, *, address, count, device_id, changing=False):
+        self._check_range(address, count)
+        tick = int(time.monotonic() - self._started_at) if changing else 0
+        if field == "bits":
+            values = [memory.get(index, bool((index + tick) % 2)) for index in range(address, address + count)]
+        else:
+            values = [memory.get(index, (index + tick) % 65536) for index in range(address, address + count)]
+        return SimpleNamespace(**{field: values})
+
+    def _write_one(self, memory, *, address, value, device_id):
+        return self._write_many(memory, address=address, values=[value], device_id=device_id)
+
+    def _write_many(self, memory, *, address, values, device_id):
+        self._check_range(address, len(values))
+        memory.update(enumerate(values, start=address))
+        return "デモ書き込み完了"
+
+    def _check_range(self, address: int, count: int) -> None:
+        if address + count > 65536:
+            raise ValueError("指定範囲がアドレスの上限を超えています。")
+
+    def close(self) -> None:
+        pass
+
+
 class ModbusBridge:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -114,10 +155,14 @@ class ModbusBridge:
         LOG_DIR.mkdir(exist_ok=True)
 
     def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            connected = self._client is not None
+            demo = isinstance(self._client, DemoClient)
         return {
             "ok": True,
             "config": self._config_to_dict(self._config),
-            "connected": self._client is not None,
+            "connected": connected,
+            "demo": demo,
             "logging": self._logging,
             "logDir": str(LOG_DIR),
             "samples": self._latest_samples[-300:],
@@ -174,6 +219,15 @@ class ModbusBridge:
         except Exception as exc:
             self._append_console("ERROR", f"接続エラー: {exc}")
             return {"ok": False, "error": str(exc)}
+
+    def connect_demo(self) -> dict[str, Any]:
+        with self._lock:
+            if self._client is not None:
+                return {"ok": False, "error": "現在の接続を切断してください。"}
+            self._client = DemoClient()
+            self._connected_config = ConnectionConfig(mode="demo")
+            self._append_console("INFO", "デモ接続しました。")
+        return {"ok": True}
 
     def disconnect(self) -> dict[str, Any]:
         self.stop_logging()
